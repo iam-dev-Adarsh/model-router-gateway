@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model Router Gateway</title>
+  <link rel="stylesheet" href="/admin/style.css">
+</head>
+<body>
+  <header>
+    <h1>Model Router Gateway</h1>
+    <span id="status"></span>
+  </header>
+  <main>
+    <section id="login">
+      <h2>Admin login</h2>
+      <form id="login-form">
+        <label>User <input id="user" autocomplete="username" required></label>
+        <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
+        <button type="submit">Log in</button>
+      </form>
+      <p id="login-error" class="error"></p>
+    </section>
+    <section id="panel" hidden>
+      <p id="uptime"></p>
+      <h2>Routes</h2>
+      <table>
+        <thead>
+          <tr><th>Alias</th><th>Request type</th><th>Cost ceiling</th><th>Latency target</th><th>Weights</th></tr>
+        </thead>
+        <tbody id="routes"></tbody>
+      </table>
+      <h2>Recent requests</h2>
+      <table>
+        <thead>
+          <tr><th>Request</th><th>Alias</th><th>Type</th><th>Backend</th><th>Status</th><th>ms</th><th>Tokens</th><th>Cost USD</th><th>Reason</th></tr>
+        </thead>
+        <tbody id="decisions"></tbody>
+      </table>
+      <button id="refresh" type="button">Refresh</button>
+    </section>
+  </main>
+  <script src="/admin/app.js"></script>
+</body>
+</html>
