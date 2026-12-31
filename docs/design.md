@@ -1,10 +1,10 @@
-# Design: Model Router Gateway, Day 1
+# Design: Model Router Gateway, Days 1 and 2
 
 ## 1. What this service is
 
 The gateway sits between clients that speak the OpenAI chat-completions API and a set of model backends. It owns routing, health tracking, fallbacks, circuit breakers, retries, queueing, per-key limits, cost accounting and the admin view. The backend stays simple and replaceable.
 
-Day 1 delivers the foundation:
+Delivered on Day 1:
 
 - Config file with strict validation and one clear error per field.
 - Routing rules by model alias and request type, with cost ceilings and weights.
@@ -13,7 +13,18 @@ Day 1 delivers the foundation:
 - A mock backend binary with on-demand latency, error rate, hang, recover and token-by-token streaming.
 - A small static admin page served by the gateway.
 
-Days 2 to 5 add active and passive health checks, circuit breakers with half-open probes, retries with backoff, fallback chains, the bounded priority queue with overload responses, per-key rate limits and quotas, the full dashboard with charts, Prometheus metrics, tests that drive the mock control endpoints, and the Docker and Docker Compose package.
+Delivered on Day 2:
+
+- Active health checks per backend on a background task.
+- Passive failure tracking per backend using `max_failures`.
+- Circuit breakers with closed, open and half-open states, a single probe, and doubling wait up to a cap.
+- Latency target rule using the rolling mean latency of the last 20 requests.
+- Retries with exponential backoff and jitter on another candidate, only before any byte reaches the client.
+- Fallback chain across the healthy candidates, with every skip and attempt recorded.
+- Bounded queue with per-key priority, `Retry-After` on overload, and logged wait time.
+- Admin status and page with per backend health, breaker state, failures, latency and open count.
+
+Days 3 to 5 add per-key rate limits and quotas, routing policy refinements, Prometheus metrics, dashboard charts, chaos tests, and the Docker and Docker Compose package.
 
 ## 2. Why Rust
 
@@ -27,11 +38,11 @@ Trade-off: compile time is longer than Go or Python. The release build is cached
 
 ## 3. Why in-process state
 
-All state lives in one process: recent routing decisions (ring buffer of 500), route tables with weighted round robin counters, and later the breaker states, health status, queues and per-key counters.
+All state lives in one process: recent routing decisions (ring buffer of 500), route tables with weighted round robin counters, per backend breaker and health state, rolling latency samples, the queue, and later the per-key counters.
 
 - One `docker compose up` starts the gateway with no Redis, Postgres or sidecar. The reviewer installs and runs it in minutes.
-- A single node needs no coordination. A breaker state or token counter is a plain `Mutex` or atomic. There is no clock skew, no network hop on the hot path, and no split-brain.
-- Restarting the gateway resets state. That is acceptable: state is short-lived operational data, not billing records of record.
+- A single node needs no coordination. A breaker state, latency sample or token counter is a plain `Mutex` or atomic. There is no clock skew, no network hop on the hot path, and no split-brain.
+- Restarting the gateway resets state. That is acceptable: health, breaker and queue state is short-lived operational data, not billing records of record.
 
 Trade-off: state does not survive a restart and does not share across replicas. Multi-region deployment is out of scope. If the project grows to several gateway replicas, the state layer can move behind a small trait later without changing routing rules or the API.
 
@@ -46,26 +57,31 @@ Fields:
 | `request_id` | string | Unique id for this request, also sent as `x-request-id`. |
 | `alias` | string | Model alias from the request body (`model` field). |
 | `request_type` | string | `chat`, `long_context` or `tool_use`. |
-| `candidates` | list of `{backend, weight}` | Backends that fit the route cost ceiling, in alias order, with the weight used for selection. |
-| `backend` | string or null | Chosen backend. Null when rejected before routing. |
-| `reason` | string | Why this backend was chosen, or why the request was rejected. |
-| `fallbacks_tried` | list of strings | Backends tried and failed before the final one. Empty on Day 1; filled from Day 3. |
-| `latency_ms` | number | Time from request start to response end, including streaming. |
+| `candidates` | list of `{backend, weight}` | Backends of the route with the weight used for selection. |
+| `skipped` | list of `{backend, reason}` | Backends not tried before or between attempts, with the reason: `breaker open`, `health check failed`, `half-open probe already in flight`, or `rolling latency N ms is over target M ms`. |
+| `attempts` | list of `{backend, outcome, reason, latency_ms, probe}` | Every backend called, in order. `outcome` is `success`, `failed` or `partial` (a stream broke after the first byte). `probe` is true for a half-open probe. |
+| `backend` | string or null | Final backend: the one that answered, or the last one tried when all failed. Null when rejected before any attempt. |
+| `reason` | string | Why this backend was chosen, or why the request was rejected or failed. |
+| `fallbacks_tried` | list of strings | Backends that failed before the final attempt. Its length is the retry count. |
+| `retries` | number | Number of retries, equal to the number of failed attempts before the final attempt. |
+| `latency_ms` | number | Total time from request start to response end, including queue wait, backoff and streaming. |
+| `wait_ms` | number | Time spent waiting in the queue for a concurrency slot. Zero when a slot was free. |
 | `prompt_tokens` | number | Prompt tokens counted by the gateway or taken from upstream `usage`. |
 | `completion_tokens` | number | Completion tokens from upstream `usage` (non-stream) or counted from SSE content deltas (stream). |
 | `total_tokens` | number | `prompt_tokens + completion_tokens`. |
-| `cost_usd` | number | `total_tokens / 1000 * cost_per_1k_tokens` of the chosen backend, rounded to 8 decimals. |
-| `status` | number | HTTP status returned to the client. |
+| `cost_usd` | number | `total_tokens / 1000 * cost_per_1k_tokens` of the final backend, rounded to 8 decimals. |
+| `status` | number | HTTP status returned to the client. A partial stream failure keeps 200 because headers were already sent. |
+| `partial` | bool | True when a stream failed after the first byte reached the client. |
 
 Log line shape (one line per request on stdout):
 
 ```json
-{"ts_ms":1767225600000,"event":"request","request_id":"req-199a2c40b10-0001","alias":"chat-default","backend":"mock-a","reason":"route=chat, request_type=chat, picked mock-a by weighted round robin (weights: mock-a=3, mock-b=2)","status":200,"ms":63,"tokens":17,"prompt_tokens":12,"completion_tokens":5,"cost_usd":0.0034}
+{"ts_ms":1798724439133,"event":"request","request_id":"req-1a2cc54cc3b-0007","alias":"chat-default","backend":"mock-b","reason":"route=chat, request_type=chat, picked mock-b by weighted round robin (weights: mock-a=3, mock-b=2)","status":200,"ms":33,"wait_ms":0,"retries":0,"partial":false,"tokens":12,"prompt_tokens":4,"completion_tokens":8,"cost_usd":0.006,"skipped":[{"backend":"mock-a","reason":"health check failed"}],"attempts":[{"backend":"mock-b","outcome":"success","reason":"ok","latency_ms":33,"probe":false}],"fallbacks_tried":[]}
 ```
 
-Rejected requests are logged too: bad auth (401), bad JSON or missing `model` (400), unknown alias (404), no backend under the cost ceiling (503), upstream failure (502/504). For these, `backend` is null and `reason` says what failed.
+Rejected requests are logged too: bad auth (401), bad JSON or missing `model` (400), unknown alias (404), no backend available (503), queue full or queue timeout (503), upstream failure on all attempts (502/504), queue overload, stream failure.
 
-## 5. Routing rules on Day 1
+## 5. Routing rules
 
 1. The alias must exist in `[[aliases]]`, else 404 with code `model_not_found`.
 2. The request type is classified from the body:
@@ -74,13 +90,12 @@ Rejected requests are logged too: bad auth (401), bad JSON or missing `model` (4
    - `chat` otherwise.
    - Prompt tokens are estimated as characters / 4, plus 4 framing characters per message, plus the JSON size of `tools`.
 3. The route is looked up by `(alias, request_type)`. If that route does not exist, the route for `(alias, chat)` is used and the reason says it is a fallback. Config validation requires every alias to have a `chat` route.
-4. Candidates are the alias backends with `cost_per_1k_tokens <= route.max_cost_per_1k_tokens`. Backends above the ceiling are dropped. If none remain, the request fails with 503 and the reason states the ceiling.
-5. When `route.weights` is set, only the backends listed in it take part, each with its route weight. When `route.weights` is empty, every alias backend takes part with its own `weight`.
-6. The backend is picked by deterministic smooth weighted round robin over the candidates. With weights 3 and 2 the picks are `a, b, a, b, a, a, b, a, b, a` for 10 requests: 6 and 4. Determinism makes the rule easy to test.
-7. The request is sent to the chosen backend with the gateway timeout. Day 1 makes one attempt. Retries, fallback chains and breaker checks plug in at this point on Days 2 and 3.
-8. Failures before a response headers success (connect error, timeout) return 502 or 504. A non-2xx upstream response is passed back with the same status. All outcomes are recorded.
-
-Latency targets and breaker fields are in the config schema now and are enforced starting Day 2, when health and latency samples exist.
+4. Candidates are the alias backends that fit the route cost ceiling. When `route.weights` is set, only the listed backends take part; when it is empty, all alias backends take part with their own `weight`. Backends over `max_cost_per_1k_tokens` are dropped. If none remain, the request fails with 503 and the reason states the ceiling.
+5. Each candidate is checked against its circuit breaker and health state. Open, failed health and busy half-open probes are skipped with a reason. If no candidate is available, the request fails with 503 and the reason lists every backend with its skip reason.
+6. Latency target rule (see section 9).
+7. Among the remaining eligible candidates, the backend is picked by deterministic smooth weighted round robin: the chosen backend first, then the other eligible candidates in alias order (latency order when every candidate is over the target). With weights 3 and 2 and no other rule active the picks are `a, b, a, b, a, a, b, a, b, a` for 10 requests.
+8. Before each attempt the gateway asks the breaker for admission. In half-open state this reserves the single probe for that attempt. If the probe slot was taken by a concurrent request, the backend is skipped and the next candidate in the plan is used.
+9. The attempt order is the plan from step 7, limited by `retry.max_attempts`. Retries use the next candidate in the plan; the same backend is not called twice for one request.
 
 ## 6. Config schema, field by field
 
@@ -100,28 +115,30 @@ TOML file. Unknown fields are rejected (parse error with line number). Parse err
 | Field | Type | Rule | Error names |
 | --- | --- | --- | --- |
 | `api_keys_env` | string | Upper case env var name. Value format: `KEY:NAME,KEY:NAME`. Each key is at least 8 characters, names and keys must be unique. Missing variable or bad format stops start. | `auth.api_keys_env` |
+| `key_priorities` | table of name to integer | Optional. Priority per key name, 0 to 9. Higher goes first in the queue. Key names use `a-z`, `0-9`, `-`, `_`. Unlisted keys use `limits.default_priority`. | `auth.key_priorities.<name>` |
 
 ### `[limits]`
 
 | Field | Type | Rule | Error names |
 | --- | --- | --- | --- |
-| `queue_size` | integer | 1 to 100000. Maximum waiting requests when the queue lands on Day 4. | `limits.queue_size` |
-| `queue_timeout_ms` | integer | 1 to 600000. Maximum wait in the queue. | `limits.queue_timeout_ms` |
-| `default_priority` | integer | 0 to 9. Priority for a request whose key has no priority set. Higher runs first. | `limits.default_priority` |
+| `queue_size` | integer | 1 to 100000. Maximum requests waiting for a concurrency slot. | `limits.queue_size` |
+| `queue_timeout_ms` | integer | 1 to 600000. Maximum wait in the queue before a 503. | `limits.queue_timeout_ms` |
+| `default_priority` | integer | 0 to 9. Priority for a key with no entry in `auth.key_priorities`. | `limits.default_priority` |
+| `max_concurrent` | integer | 1 to 100000. Maximum chat requests running at the same time. Extra requests wait in the queue. | `limits.max_concurrent` |
 
 ### `[timeouts]`
 
 | Field | Type | Rule | Error names |
 | --- | --- | --- | --- |
-| `backend_timeout_ms` | integer | 100 to 600000. Per-request timeout to one backend, includes the full stream. | `timeouts.backend_timeout_ms` |
+| `backend_timeout_ms` | integer | 100 to 600000. Per-attempt timeout to one backend, includes reading the full non-stream body or the whole stream. | `timeouts.backend_timeout_ms` |
 | `connect_timeout_ms` | integer | 10 to 60000, and not greater than `backend_timeout_ms`. TCP connect timeout. | `timeouts.connect_timeout_ms` |
 
 ### `[retry]`
 
 | Field | Type | Rule | Error names |
 | --- | --- | --- | --- |
-| `max_attempts` | integer | 1 to 5. Total attempts per request, 1 means no retry. | `retry.max_attempts` |
-| `base_backoff_ms` | integer | 0 to 5000, and not greater than `max_backoff_ms`. | `retry.base_backoff_ms` |
+| `max_attempts` | integer | 1 to 5. Total backend attempts per request, 1 means no retry. | `retry.max_attempts` |
+| `base_backoff_ms` | integer | 0 to 5000, and not greater than `max_backoff_ms`. First backoff delay base. | `retry.base_backoff_ms` |
 | `max_backoff_ms` | integer | 0 to 30000. Cap for exponential backoff. | `retry.max_backoff_ms` |
 
 ### `[routing]`
@@ -136,13 +153,13 @@ TOML file. Unknown fields are rejected (parse error with line number). Parse err
 | --- | --- | --- | --- |
 | `name` | string | Not empty, only `a-z`, `0-9`, `-`, `_`. Must be unique across backends. | `backends[i].name` |
 | `url` | string | `http://` or `https://` URL with a host. No trailing slash needed. | `backends[i].url` |
-| `weight` | integer | 1 to 1000. Default weight when a route has no override. | `backends[i].weight` |
+| `weight` | integer | 1 to 1000. Default weight when a route has no weights. | `backends[i].weight` |
 | `cost_per_1k_tokens` | number | Greater than 0 and at most 1000. USD per 1000 tokens. | `backends[i].cost_per_1k_tokens` |
-| `health_path` | string | Starts with `/` and has no spaces. Used by active health checks from Day 2. | `backends[i].health_path` |
+| `health_path` | string | Starts with `/` and has no spaces. Path called by active health checks. | `backends[i].health_path` |
 | `health_interval_ms` | integer | 100 to 600000. Time between health checks. | `backends[i].health_interval_ms` |
 | `health_timeout_ms` | integer | 10 to 60000. Timeout of one health check. | `backends[i].health_timeout_ms` |
-| `max_failures` | integer | 1 to 100. Consecutive failures that open the breaker. | `backends[i].max_failures` |
-| `open_ms` | integer | 100 to 600000. Time the breaker stays open before half-open probing. | `backends[i].open_ms` |
+| `max_failures` | integer | 1 to 100. Consecutive failed requests that open the breaker. | `backends[i].max_failures` |
+| `open_ms` | integer | 100 to 600000. Time the breaker stays open before half-open probing. The wait can double up to 8 times this value. | `backends[i].open_ms` |
 
 ### `[[aliases]]`, one table per model alias, at least one required
 
@@ -158,8 +175,8 @@ TOML file. Unknown fields are rejected (parse error with line number). Parse err
 | `alias` | string | Must exist in `[[aliases]]`. | `routes[i].alias` |
 | `request_type` | string | One of `chat`, `long_context`, `tool_use`. | `routes[i].request_type` (parse error with line) |
 | `max_cost_per_1k_tokens` | number | Greater than 0 and at most 1000. Backends above this cost are not candidates. | `routes[i].max_cost_per_1k_tokens` |
-| `latency_target_ms` | integer | 1 to 600000. Routing uses it from Day 2. | `routes[i].latency_target_ms` |
-| `weights` | table of name to integer | Optional. Each key must be a backend in this route alias, each value 1 to 1000. When set, only the listed backends are candidates for this route. When empty, all alias backends are candidates with their own `weight`. | `routes[i].weights.<name>` |
+| `latency_target_ms` | integer | 1 to 600000. Backends over this rolling latency are skipped when another candidate fits. | `routes[i].latency_target_ms` |
+| `weights` | table of name to integer | Optional. Each key must be a backend in this route alias, each value 1 to 1000. When set, only the listed backends are candidates. When empty, all alias backends are candidates with their own `weight`. | `routes[i].weights.<name>` |
 
 Cross-field rules:
 
@@ -167,7 +184,99 @@ Cross-field rules:
 - Every alias needs a `chat` route: `routes: alias \`x\` has no route with request_type \`chat\``.
 - At least one backend, alias and route are required.
 
-## 7. HTTP API
+## 7. Active health checks
+
+One background task per backend starts with the gateway. It calls `url + health_path` with `health_timeout_ms`, records the result, then sleeps `health_interval_ms`. The first check runs at start.
+
+For each backend the gateway records: last check time (epoch ms), last result (ok or failed), last check latency, consecutive failed checks, and the current breaker state. A check passes when the response status is 2xx, including any 3xx redirect followed by the HTTP client.
+
+Rules:
+
+- A failed health check in closed state opens the breaker at once and the backend is not chosen. The skip reason is `health check failed`.
+- A healthy check in closed state clears the health failure count.
+- A healthy check in open state does not close the breaker early. It closes only when the open timer has expired, which means that check was the probe.
+- A failed check while the open timer has already expired counts as a failed probe and doubles the wait.
+- A failed check in half-open state counts as a failed probe and doubles the wait.
+- A check that succeeds in half-open state closes the breaker and resets the counters.
+
+## 8. Circuit breaker state machine
+
+Each backend has one breaker: `closed`, `open` or `half-open`.
+
+```
+                 passive failures reach max_failures
+                 or a health check fails
+        +--------+  ----------------------------------->  +------+
+        | closed |                                        | open |
+        +--------+  <-----------------------------------  +------+
+             ^        half-open probe succeeds                 |
+             |        (breaker closes, counters reset)        | open_ms elapsed
+             |                                                v
+             |        probe fails: reopen, wait doubles  +-----------+
+             +----------------------------------------  | half-open |
+                                                       +-----------+
+```
+
+- Closed: requests flow. Each failed request adds one to the passive failure count. A successful request resets that count to zero. When the count reaches `max_failures`, the breaker opens.
+- Open: every request skips the backend with reason `breaker open` (or `health check failed` when the last health check failed). The request that opens the breaker is still recorded. When `open_ms` has passed, the next check, health check or request moves the breaker to half-open.
+- Half-open: exactly one probe is allowed. For a request, the probe is one normal request, marked `probe: true` in the decision record. Concurrent requests skip the backend with reason `half-open probe already in flight`. For the health loop, the probe is the next health check.
+- Probe success closes the breaker, resets the passive and health failure counts, and resets the wait to `open_ms`.
+- Probe failure opens the breaker again and doubles the wait: `open_ms`, `2 * open_ms`, `4 * open_ms`, up to a cap of `8 * open_ms`. Each opening adds one to `breaker_opens`, which the admin page shows as the open count.
+- A successful request in closed state does not reduce the wait; only a closed breaker resets it when the probe succeeds.
+- A successful request records its latency in the rolling window. A failed request does not.
+
+The breaker is a process local state. State stays in one `Mutex` per backend, so transitions are atomic with respect to concurrent requests and health checks.
+
+## 9. Latency target rule
+
+The gateway keeps the last 20 request latencies per backend (successful requests) and uses the mean, not p95. The health check latency is used only until the first request sample exists. Samples older than the last 20 are dropped.
+
+For a route with `latency_target_ms`:
+
+- A candidate whose rolling mean latency is above the target is skipped with reason `rolling latency N ms is over target M ms`, as long as at least one available candidate is at or under the target.
+- If every available candidate is over the target, none is skipped. The gateway picks the candidate with the lowest rolling latency (ties go to alias order) and says so in the reason: `all candidates are over the latency target M ms, picked lowest latency N ms`. The rest of the plan follows in latency order.
+- A backend with no request samples and no health check latency counts as 0 ms and is not over the target.
+
+## 10. Retries, backoff and fallback chain
+
+The plan from routing lists the chosen backend first, then the other eligible candidates in order.
+
+- Each attempt is a single HTTP request to one backend with the gateway timeout. The request is copied to the next candidate unchanged.
+- A retry is safe only while no byte of the response has been sent to the client. The gateway sends nothing to the client until an attempt returns a 2xx response with its first body available. For streaming, the response starts only after the upstream accepts the request and returns 2xx.
+- For non-stream requests the gateway reads the full upstream body before it replies, so a body read failure can still retry the next candidate.
+- Retryable failures: connect or transport error, timeout, response body error before any byte is sent, upstream status 429 or any 5xx. Other 4xx responses are returned to the client with the upstream status and are not retried.
+- Backoff between attempts: `min(base_backoff_ms * 2^(attempt - 1), max_backoff_ms)` with full jitter, a random wait from 0 to that delay. `base_backoff_ms = 0` means no wait.
+- `retry.max_attempts` counts HTTP attempts, not skips. A backend skipped at admission does not use an attempt.
+- Fallback chain: if the chosen backend fails, the next candidate in the plan is tried, and so on until success, `max_attempts`, or the end of the plan. Every call is recorded in `attempts` with its own reason and latency; `fallbacks_tried` lists the failed backends before the final attempt; `retries` is its length.
+- When every attempt fails, the client gets 502 (or 504 after a timeout) with code `backend_failed` and a message that names every backend and its reason, for example `all backends failed for alias chat-default: mock-a: upstream returned status 500; mock-b: upstream returned status 500`.
+- Before the first byte of a stream, a failure is handled like any other failure and can retry another candidate.
+
+## 11. Streaming safety and partial failures
+
+Once the first streamed byte has been sent to the client, the request is committed:
+
+- The gateway never retries and never calls another backend for that request.
+- If the upstream stream breaks, the gateway stops reading, records the attempt with `outcome: "partial"`, sets `partial: true` on the decision, keeps status 200 because headers were already sent, and adds the failure to `reason`.
+- The client receives one last SSE event before the stream ends: `data: {"error":{"message":"backend \`mock-a\` stream failed after the first byte: ...","type":"upstream_error","code":"partial_failure"}}`.
+- If the client closes the stream early, the decision is also recorded once as `partial` with reason `stream ended before the upstream finished`.
+- The concurrency slot is held for the whole stream and released when the stream ends.
+
+The safety predicate lives in `resilience::should_retry(bytes_sent, attempts_made, max_attempts, has_next)`. Retrying is allowed only when `bytes_sent` is false, attempts remain and a next candidate exists.
+
+## 12. Queue policy
+
+Before any backend call, a request must take a concurrency slot. At most `limits.max_concurrent` chat requests run at the same time. Extra requests wait in a bounded in-process queue.
+
+- Priority comes from `auth.key_priorities[key name]`, else `limits.default_priority`. Higher number runs first.
+- Requests with the same priority run in arrival order (FIFO).
+- When a slot frees, the highest priority waiter gets it. A waiter whose receiver has already given up is skipped.
+- Queue full: if `queue_size` requests are already waiting, the new request gets 503 with code `queue_full`, a JSON body naming the queue size, and `Retry-After: 1 + queue_timeout_ms / 1000` seconds.
+- Queue timeout: a waiting request that gets no slot within `queue_timeout_ms` leaves the queue and gets 503 with code `queue_timeout`, the wait time in the message, and the same `Retry-After`.
+- The queue rejections are closed early, before any backend attempt, and are written to the decision log with `wait_ms` and no attempts.
+- A request that waits records its wait in `wait_ms` in the decision record and the JSON log line. `latency_ms` includes the wait.
+- A slot is held until the reply is complete: until the non-stream body is read, or until a stream ends or is dropped.
+
+## 13. HTTP API
 
 | Method and path | Auth | Response |
 | --- | --- | --- |
@@ -175,43 +284,68 @@ Cross-field rules:
 | `GET /v1/models` | `Authorization: Bearer <api key>` | OpenAI style model list; ids are alias names. |
 | `POST /v1/chat/completions` | `Authorization: Bearer <api key>` | OpenAI chat-completions JSON, or SSE when `stream: true`. |
 | `GET /admin` | none for the static page | Login form; data comes from `/admin/api/status`. |
-| `GET /admin/api/status` | HTTP Basic, `admin_user` + env password | Uptime, aliases, routes, recent decisions. |
+| `GET /admin/api/status` | HTTP Basic, `admin_user` + env password | Uptime, aliases, routes, per backend health and breaker state, queue state, recent decisions. |
 
-Errors use `{"error":{"message":...,"type":"invalid_request_error","code":...}}` with codes `invalid_api_key`, `invalid_request`, `model_not_found`, `no_backend`, `upstream_error`, `upstream_timeout`.
+Errors use `{"error":{"message":...,"type":"invalid_request_error","code":...}}` with codes `invalid_api_key`, `invalid_request`, `model_not_found`, `no_backend`, `queue_full`, `queue_timeout`, `backend_failed`, `upstream_error`, `upstream_timeout`. Queue responses also carry `Retry-After`.
 
-Streaming: the gateway passes upstream SSE bytes through unchanged and parses `data:` events as they pass to count completion tokens (one per non-empty `delta.content` or `delta.tool_calls`). If the stream includes a usage chunk, its `completion_tokens` wins. The decision and log line are written when the stream ends.
+Streaming: the gateway passes upstream SSE bytes through unchanged and parses `data:` events as they pass to count completion tokens (one per non-empty `delta.content` or `delta.tool_calls`). If the stream includes a usage chunk, its `completion_tokens` wins. The decision and log line are written when the stream ends, breaks or is closed.
 
-## 8. Mock backend binary
+## 14. Admin status
+
+`GET /admin/api/status` returns a `backends` array in config order. Each entry has:
+
+| Field | Meaning |
+| --- | --- |
+| `name` | Backend name. |
+| `state` | `closed`, `open` or `half-open`. |
+| `failures` | Consecutive failed requests (passive count). |
+| `max_failures` | Threshold that opens the breaker. |
+| `health_failures` | Consecutive failed health checks. |
+| `breaker_opens` | Number of times the breaker opened. |
+| `last_check_ms` | Time of the last health check in epoch ms, or null. |
+| `last_check_ok` | Result of the last health check, or null. |
+| `last_check_latency_ms` | Latency of the last health check, or null. |
+| `rolling_latency_ms` | Rolling mean latency used by the latency target rule. |
+| `latency_samples` | Number of request samples in the rolling window (0 to 20). |
+| `open_remaining_ms` | Time left while open. Zero otherwise. |
+| `probe_in_flight` | True while a half-open probe is running. |
+
+The response also has `queue` (`active`, `waiting`, `max_concurrent`, `queue_size`) and `decisions` with the fields from section 4. The admin page shows plain tables: Backends (state, failures, last health check, rolling latency, breaker opens), Routes, and Recent requests (final backend, status, total ms, wait ms, retries, tokens, cost, tried and skipped with reasons).
+
+## 15. Mock backend binary
 
 `mock-backend` listens on `127.0.0.1` and speaks the same chat-completions shape.
 
-Flags: `--name`, `--port`, `--latency-ms`, `--error-rate` (0.0 to 1.0), `--hang`, `--recover-after-ms`, `--chunk-ms` (delay between stream tokens), `--words` (tokens per reply, 1 to 64).
+Flags: `--name`, `--port`, `--latency-ms`, `--error-rate` (0.0 to 1.0), `--hang`, `--recover-after-ms`, `--chunk-ms` (delay between stream tokens), `--words` (tokens per reply, 1 to 64), `--fail-after-chunks` (break the stream after N content chunks).
 
 Endpoints:
 
-- `GET /health` returns 200, or 503 while `hang` is true. Health checks on Day 2 can use it.
-- `POST /v1/chat/completions` returns a reply where every word is one token. With `stream: true` it sends one SSE chunk per token, then a finish chunk, an optional usage chunk when `stream_options.include_usage` is true, then `data: [DONE]`.
+- `GET /health` returns 200, or 503 while `hang` is true.
+- `POST /v1/chat/completions` returns a reply where every word is one token. With `stream: true` it sends one SSE chunk per token, then a finish chunk, an optional usage chunk when `stream_options.include_usage` is true, then `data: [DONE]`. With `fail_after_chunks = N` it sends N content chunks and then aborts the stream with an error.
 - `GET /v1/models` lists one mock model.
-- `GET /control` returns current state: `latency_ms`, `error_rate`, `hang`, `chunk_ms`, `words_per_reply`, `requests`.
-- `POST /control` changes any of those fields, for example `{"hang":true}` or `{"latency_ms":500,"error_rate":0.5}`. A hung request waits until `hang` is false, then continues. Bad values return 400.
-- `POST /control/recover` clears failure modes: `hang=false`, `error_rate=0.0`.
+- `GET /control` returns current state: `latency_ms`, `error_rate`, `hang`, `chunk_ms`, `words_per_reply`, `fail_after_chunks`, `requests`.
+- `POST /control` changes any of those fields, for example `{"hang":true}`, `{"latency_ms":500,"error_rate":0.5}`, `{"error_rate":1.0}` or `{"fail_after_chunks":2}`. A hung request waits until `hang` is false, then continues. Bad values return 400.
+- `POST /control/recover` clears failure modes: `hang=false`, `error_rate=0.0`, `fail_after_chunks` cleared.
 
-`--hang` with `--recover-after-ms N` makes the backend hang at start and recover by itself after N ms. Chaos tests on later days can call `/control` to fail, slow down or recover a backend without a restart.
+`--hang` with `--recover-after-ms N` makes the backend hang at start and recover by itself after N ms. Tests and chaos scripts call `/control` to fail, slow down, break streams or recover a backend without a restart.
 
-## 9. Module map
+## 16. Module map
 
 | File | Role |
 | --- | --- |
 | `src/config.rs` | Config structs, TOML parsing, every field rule and error message. |
 | `src/auth.rs` | API key parsing, env secret resolution, key lookup. |
-| `src/router.rs` | Request classification, token estimate, candidate build, weighted round robin. |
+| `src/resilience.rs` | Breaker state machine, health results, rolling latency, retry safety and backoff helpers, backend snapshots. |
+| `src/health.rs` | Background active health check loop for one backend. |
+| `src/queue.rs` | Bounded concurrency slots with priority queue and wait timeout. |
+| `src/router.rs` | Request classification, token estimate, candidate build, breaker and latency filters, weighted round robin. |
 | `src/decision.rs` | Decision record, log line, bounded in-process decision log. |
-| `src/server.rs` | Axum app, API handlers, proxy and SSE pass-through, admin endpoints. |
-| `src/mock.rs` | Mock backend app, control endpoints, streaming generator. |
+| `src/server.rs` | Axum app, API handlers, queue, retry and fallback loop, proxy and SSE pass-through, admin endpoints. |
+| `src/mock.rs` | Mock backend app, control endpoints, streaming generator and stream failure mode. |
 | `src/bin/gateway.rs` | Gateway entry point and argument parsing. |
 | `src/bin/mock_backend.rs` | Mock backend entry point and flag parsing. |
 | `static/` | Admin page (plain HTML, CSS, small JS), embedded into the binary. |
 
-## 10. Logging
+## 17. Logging
 
-Request logs are one JSON object per line on stdout; startup messages go to stderr. Each line has `ts_ms`, `event`, `request_id`, `alias`, `backend`, `reason`, `status`, `ms`, `tokens`, `prompt_tokens`, `completion_tokens`, `cost_usd`. The gateway keeps the last 500 decisions in memory for the admin page.
+Request logs are one JSON object per line on stdout; startup messages go to stderr. Each line has `ts_ms`, `event`, `request_id`, `alias`, `backend`, `reason`, `status`, `ms`, `wait_ms`, `retries`, `partial`, `tokens`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `skipped`, `attempts` and `fallbacks_tried`. The gateway keeps the last 500 decisions in memory for the admin page.

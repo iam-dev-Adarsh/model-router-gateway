@@ -26,6 +26,7 @@ pub struct MockOptions {
     pub recover_after_ms: Option<u64>,
     pub chunk_ms: u64,
     pub words_per_reply: usize,
+    pub fail_after_chunks: Option<u32>,
 }
 
 impl Default for MockOptions {
@@ -38,6 +39,7 @@ impl Default for MockOptions {
             recover_after_ms: None,
             chunk_ms: 20,
             words_per_reply: 8,
+            fail_after_chunks: None,
         }
     }
 }
@@ -51,6 +53,7 @@ pub struct MockStateJson {
     pub hang: bool,
     pub chunk_ms: u64,
     pub words_per_reply: usize,
+    pub fail_after_chunks: Option<u32>,
     pub requests: u64,
 }
 
@@ -63,6 +66,7 @@ pub struct MockPatch {
     pub hang: Option<bool>,
     pub chunk_ms: Option<u64>,
     pub words_per_reply: Option<usize>,
+    pub fail_after_chunks: Option<u32>,
 }
 
 struct Inner {
@@ -71,6 +75,7 @@ struct Inner {
     hang: bool,
     chunk_ms: u64,
     words_per_reply: usize,
+    fail_after_chunks: Option<u32>,
     requests: u64,
 }
 
@@ -91,6 +96,7 @@ impl MockBackend {
                 hang: options.hang,
                 chunk_ms: options.chunk_ms,
                 words_per_reply: options.words_per_reply.clamp(1, 64),
+                fail_after_chunks: options.fail_after_chunks,
                 requests: 0,
             }),
             rng: AtomicU64::new(0x2545_F491_4F6C_DD1D),
@@ -122,6 +128,7 @@ impl MockBackend {
             hang: inner.hang,
             chunk_ms: inner.chunk_ms,
             words_per_reply: inner.words_per_reply,
+            fail_after_chunks: inner.fail_after_chunks,
             requests: inner.requests,
         }
     }
@@ -172,14 +179,21 @@ impl MockBackend {
             }
             inner.words_per_reply = words;
         }
+        if let Some(chunks) = patch.fail_after_chunks {
+            if chunks > 64 {
+                return Err("fail_after_chunks must be at most 64".to_string());
+            }
+            inner.fail_after_chunks = Some(chunks);
+        }
         Ok(self.snapshot_inner(&inner))
     }
 
-    /// Clear failure modes: stop hanging and set error rate to zero.
+    /// Clear failure modes: stop hanging, set error rate to zero, stop breaking streams.
     pub fn recover(&self) -> MockStateJson {
         let mut inner = self.lock();
         inner.hang = false;
         inner.error_rate = 0.0;
+        inner.fail_after_chunks = None;
         self.snapshot_inner(&inner)
     }
 
@@ -299,6 +313,8 @@ struct MockStreamState {
     prompt_tokens: u32,
     completion_tokens: u32,
     chunk_ms: u64,
+    fail_after_chunks: Option<u32>,
+    failed: bool,
 }
 
 async fn mock_chat(State(backend): State<Arc<MockBackend>>, body: Bytes) -> Response {
@@ -381,9 +397,20 @@ async fn mock_chat(State(backend): State<Arc<MockBackend>>, body: Bytes) -> Resp
         prompt_tokens,
         completion_tokens,
         chunk_ms: snapshot.chunk_ms,
+        fail_after_chunks: snapshot.fail_after_chunks,
+        failed: false,
     };
 
     let body_stream = stream::unfold(initial, |mut st| async move {
+        if st.failed {
+            return None;
+        }
+        if let Some(limit) = st.fail_after_chunks {
+            if st.step == limit as usize + 1 {
+                st.failed = true;
+                return Some((Err(std::io::Error::other("mock stream failure")), st));
+            }
+        }
         let word_count = st.words.len();
         let usage_step = if st.include_usage {
             word_count + 2

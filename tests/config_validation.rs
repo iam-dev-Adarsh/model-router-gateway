@@ -110,6 +110,33 @@ fn rejects_bad_default_priority() {
 }
 
 #[test]
+fn rejects_bad_max_concurrent() {
+    expect_bad(
+        "max_concurrent = 8",
+        "max_concurrent = 0",
+        &["limits.max_concurrent", "1 and 100000"],
+    );
+}
+
+#[test]
+fn rejects_bad_key_priority() {
+    expect_bad(
+        "key_priorities = { dev = 5, batch = 1 }",
+        "key_priorities = { dev = 10, batch = 1 }",
+        &["auth.key_priorities.dev", "0 and 9"],
+    );
+}
+
+#[test]
+fn rejects_bad_key_priority_name() {
+    expect_bad(
+        "key_priorities = { dev = 5, batch = 1 }",
+        "key_priorities = { \"Bad Name\" = 5 }",
+        &["auth.key_priorities", "key name", "Bad Name"],
+    );
+}
+
+#[test]
 fn rejects_bad_backend_timeout_ms() {
     expect_bad(
         "backend_timeout_ms = 30000",
@@ -407,6 +434,7 @@ api_keys_env = "ROUTER_API_KEYS"
 queue_size = 64
 queue_timeout_ms = 2000
 default_priority = 3
+max_concurrent = 8
 
 [timeouts]
 backend_timeout_ms = 30000

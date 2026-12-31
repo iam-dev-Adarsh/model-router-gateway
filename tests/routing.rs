@@ -106,7 +106,7 @@ fn cost_ceiling_rejects_when_all_backends_are_too_expensive() {
     let err = router
         .choose("chat-default", RequestType::Chat)
         .expect_err("no backend fits the ceiling");
-    assert!(matches!(err, RouteError::NoCandidate(_)));
+    assert!(matches!(err, RouteError::NoCandidate { .. }));
     assert_eq!(err.status().as_u16(), 503);
     assert!(err.message().contains("ceiling"), "{}", err.message());
     assert!(err.message().contains("chat-default"), "{}", err.message());

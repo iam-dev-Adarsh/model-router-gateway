@@ -10,11 +10,14 @@ admin_password_env = "ROUTER_ADMIN_PASSWORD"
 
 [auth]
 api_keys_env = "ROUTER_API_KEYS"
+# Priority per key name, 0 to 9. Higher runs first. Unlisted keys use default_priority.
+key_priorities = { dev = 5, batch = 1 }
 
 [limits]
 queue_size = 64
 queue_timeout_ms = 2000
 default_priority = 3
+max_concurrent = 8
 
 [timeouts]
 backend_timeout_ms = 30000

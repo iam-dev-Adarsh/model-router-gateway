@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE,
+};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -19,8 +21,12 @@ use serde_json::{json, Value};
 
 use crate::auth::RuntimeAuth;
 use crate::config::{BackendConfig, Config, RequestType};
-use crate::decision::{now_ms, Candidate, DecisionLog, RoutingDecision};
-use crate::router::{self, Router};
+use crate::decision::{
+    now_ms, AttemptRecord, Candidate, DecisionLog, RoutingDecision, SkippedEntry,
+};
+use crate::queue::{Permit, QueueError, Scheduler};
+use crate::resilience::{self, Admission};
+use crate::router::{self, RouteError, RouteOutcome, Router};
 
 const ADMIN_HTML: &str = include_str!("../static/index.html");
 const ADMIN_CSS: &str = include_str!("../static/style.css");
@@ -33,6 +39,7 @@ pub struct AppState {
     pub decisions: DecisionLog,
     pub client: reqwest::Client,
     pub auth: RuntimeAuth,
+    pub queue: Scheduler,
     backends: HashMap<String, BackendConfig>,
     request_counter: AtomicU64,
     started: Instant,
@@ -45,17 +52,28 @@ impl AppState {
             .build()
             .map_err(|e| format!("timeouts: cannot build the HTTP client: {e}"))?;
         let router = Router::new(&config);
-        let backends = config
+        let queue = Scheduler::new(config.limits.max_concurrent, config.limits.queue_size);
+        let backends: HashMap<String, BackendConfig> = config
             .backends
             .iter()
             .map(|b| (b.name.clone(), b.clone()))
             .collect();
+        let registry = router.registry().clone();
+        for backend in &config.backends {
+            let backend = backend.clone();
+            let client = client.clone();
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                crate::health::run(backend, client, registry).await;
+            });
+        }
         Ok(Arc::new(AppState {
             config: Arc::new(config),
             router,
             decisions: DecisionLog::new(),
             client,
             auth,
+            queue,
             backends,
             request_counter: AtomicU64::new(0),
             started: Instant::now(),
@@ -118,17 +136,17 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-fn check_api_key(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCode, String)> {
+/// Returns the key name for a valid API key.
+fn check_api_key(state: &AppState, headers: &HeaderMap) -> Result<String, (StatusCode, String)> {
     let Some(token) = bearer_token(headers) else {
         return Err((
             StatusCode::UNAUTHORIZED,
             "missing Authorization: Bearer <api key> header".to_string(),
         ));
     };
-    if state.auth.find_key(token).is_some() {
-        Ok(())
-    } else {
-        Err((StatusCode::UNAUTHORIZED, "unknown API key".to_string()))
+    match state.auth.find_key(token) {
+        Some(key) => Ok(key.name.clone()),
+        None => Err((StatusCode::UNAUTHORIZED, "unknown API key".to_string())),
     }
 }
 
@@ -228,11 +246,14 @@ async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             })
         })
         .collect();
+    let backends = state.router.registry().snapshots(Instant::now());
     Json(json!({
         "gateway": "model-router-gateway",
         "uptime_s": state.started.elapsed().as_secs(),
         "aliases": aliases,
         "routes": routes,
+        "backends": backends,
+        "queue": state.queue.snapshot(),
         "decisions": state.decisions.recent()
     }))
     .into_response()
@@ -245,13 +266,18 @@ struct DecisionContext {
     alias: String,
     request_type: RequestType,
     candidates: Vec<Candidate>,
+    skipped: Vec<SkippedEntry>,
+    attempts: Vec<AttemptRecord>,
     backend: Option<String>,
     reason: String,
     started: Instant,
+    wait_ms: u64,
     prompt_tokens: u32,
     cost_per_1k_tokens: f64,
 }
 
+/// Build the routing decision, store it and write the JSON log line.
+#[allow(clippy::too_many_arguments)]
 fn finalize(
     state: &AppState,
     ctx: DecisionContext,
@@ -259,32 +285,51 @@ fn finalize(
     extra_reason: Option<String>,
     completion_tokens: u32,
     prompt_override: Option<u32>,
+    final_attempt: Option<AttemptRecord>,
+    partial: bool,
 ) -> RoutingDecision {
     let prompt_tokens = match prompt_override {
         Some(value) if value > 0 => value,
         _ => ctx.prompt_tokens,
     };
+    let total_tokens = prompt_tokens + completion_tokens;
+    let cost_usd =
+        ((f64::from(total_tokens) / 1000.0) * ctx.cost_per_1k_tokens * 1e8).round() / 1e8;
+    let mut attempts = ctx.attempts;
+    if let Some(attempt) = final_attempt {
+        attempts.push(attempt);
+    }
+    // Backends that failed before the final attempt.
+    let fallbacks_tried: Vec<String> = attempts
+        .iter()
+        .take(attempts.len().saturating_sub(1))
+        .filter(|a| a.outcome == "failed")
+        .map(|a| a.backend.clone())
+        .collect();
+    let retries = fallbacks_tried.len() as u32;
     let reason = match extra_reason {
         Some(extra) => format!("{}; {extra}", ctx.reason),
         None => ctx.reason.clone(),
     };
-    let total_tokens = prompt_tokens + completion_tokens;
-    let cost_usd =
-        ((f64::from(total_tokens) / 1000.0) * ctx.cost_per_1k_tokens * 1e8).round() / 1e8;
     let decision = RoutingDecision {
         request_id: ctx.request_id,
         alias: ctx.alias,
         request_type: ctx.request_type.as_str().to_string(),
         candidates: ctx.candidates,
+        skipped: ctx.skipped,
+        attempts,
         backend: ctx.backend,
         reason,
-        fallbacks_tried: Vec::new(),
+        fallbacks_tried,
+        retries,
         latency_ms: ctx.started.elapsed().as_millis() as u64,
+        wait_ms: ctx.wait_ms,
         prompt_tokens,
         completion_tokens,
         total_tokens,
         cost_usd,
         status: status.as_u16(),
+        partial,
     };
     state.decisions.record(decision.clone());
     println!("{}", decision.log_line());
@@ -292,6 +337,7 @@ fn finalize(
 }
 
 /// Record and log a chat request that was rejected before any backend was called.
+#[allow(clippy::too_many_arguments)]
 fn reject(
     state: &AppState,
     request_id: &str,
@@ -299,6 +345,10 @@ fn reject(
     body: &[u8],
     status: StatusCode,
     reason: String,
+    code: &str,
+    retry_after_s: Option<u64>,
+    wait_ms: u64,
+    extra: Option<(&str, Vec<AttemptRecord>, Vec<SkippedEntry>)>,
 ) -> Response {
     let alias = serde_json::from_slice::<Value>(body)
         .ok()
@@ -309,24 +359,44 @@ fn reject(
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "unknown".to_string());
+    let (request_type, attempts, skipped, backend) = match extra {
+        Some((request_type, attempts, skipped)) => {
+            let backend = attempts.last().map(|a| a.backend.clone());
+            (request_type.to_string(), attempts, skipped, backend)
+        }
+        None => ("unknown".to_string(), Vec::new(), Vec::new(), None),
+    };
     let decision = RoutingDecision {
         request_id: request_id.to_string(),
         alias,
-        request_type: "unknown".to_string(),
+        request_type,
         candidates: Vec::new(),
-        backend: None,
+        skipped,
+        attempts,
+        backend,
         reason: reason.clone(),
         fallbacks_tried: Vec::new(),
+        retries: 0,
         latency_ms: started.elapsed().as_millis() as u64,
+        wait_ms,
         prompt_tokens: 0,
         completion_tokens: 0,
         total_tokens: 0,
         cost_usd: 0.0,
         status: status.as_u16(),
+        partial: false,
     };
     state.decisions.record(decision.clone());
     println!("{}", decision.log_line());
-    api_error(status, &reason, error_code_for(status))
+    let mut response = api_error(status, &reason, code);
+    if let Some(seconds) = retry_after_s {
+        let _ = response.headers_mut().insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&seconds.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1")),
+        );
+    }
+    response
 }
 
 fn with_request_id(mut response: Response, request_id: &str) -> Response {
@@ -344,9 +414,30 @@ async fn chat_completions(
     let request_id = state.next_request_id();
     let started = Instant::now();
 
-    if let Err((status, message)) = check_api_key(&state, &headers) {
-        return reject(&state, &request_id, started, &body, status, message);
-    }
+    let key_name = match check_api_key(&state, &headers) {
+        Ok(name) => name,
+        Err((status, message)) => {
+            return reject(
+                &state,
+                &request_id,
+                started,
+                &body,
+                status,
+                message,
+                error_code_for(status),
+                None,
+                0,
+                None,
+            );
+        }
+    };
+    let priority = state
+        .config
+        .auth
+        .key_priorities
+        .get(&key_name)
+        .copied()
+        .unwrap_or(state.config.limits.default_priority);
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
@@ -358,6 +449,10 @@ async fn chat_completions(
                 &body,
                 StatusCode::BAD_REQUEST,
                 format!("invalid JSON body: {err}"),
+                "invalid_request",
+                None,
+                0,
+                None,
             );
         }
     };
@@ -374,6 +469,10 @@ async fn chat_completions(
             &body,
             StatusCode::BAD_REQUEST,
             "missing required string field `model`".to_string(),
+            "invalid_request",
+            None,
+            0,
+            None,
         );
     };
 
@@ -388,131 +487,387 @@ async fn chat_completions(
         Ok(outcome) => outcome,
         Err(err) => {
             let status = err.status();
-            let reason = err.message().to_string();
-            return reject(&state, &request_id, started, &body, status, reason);
-        }
-    };
-
-    let Some(backend) = state.backends.get(&outcome.chosen).cloned() else {
-        return reject(
-            &state,
-            &request_id,
-            started,
-            &body,
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!("backend `{}` is not configured", outcome.chosen),
-        );
-    };
-
-    let ctx = DecisionContext {
-        request_id: request_id.clone(),
-        alias,
-        request_type,
-        candidates: outcome.candidates,
-        backend: Some(outcome.chosen.clone()),
-        reason: outcome.reason,
-        started,
-        prompt_tokens,
-        cost_per_1k_tokens: backend.cost_per_1k_tokens,
-    };
-
-    let url = format!("{}/v1/chat/completions", backend.url.trim_end_matches('/'));
-    let upstream = state
-        .client
-        .post(&url)
-        .timeout(Duration::from_millis(
-            state.config.timeouts.backend_timeout_ms,
-        ))
-        .header(CONTENT_TYPE, "application/json")
-        .json(&payload)
-        .send()
-        .await;
-
-    let response = match upstream {
-        Ok(response) => response,
-        Err(err) => {
-            let timed_out = err.is_timeout();
-            let status = if timed_out {
-                StatusCode::GATEWAY_TIMEOUT
-            } else {
-                StatusCode::BAD_GATEWAY
+            let code = match err {
+                RouteError::UnknownModel(_) => "model_not_found",
+                RouteError::NoCandidate { .. } => "no_backend",
             };
-            let detail = if timed_out {
-                "upstream request timed out".to_string()
-            } else {
-                format!("upstream request failed: {}", err.without_url())
-            };
-            let decision = finalize(&state, ctx, status, Some(detail), 0, None);
-            return with_request_id(
-                api_error(status, &decision.reason, error_code_for(status)),
+            let skipped = err.skipped().to_vec();
+            let extra = Some((request_type.as_str(), Vec::new(), skipped));
+            return reject(
+                &state,
                 &request_id,
+                started,
+                &body,
+                status,
+                err.message().to_string(),
+                code,
+                None,
+                0,
+                extra,
             );
         }
     };
 
-    let upstream_status = response.status();
-    if !upstream_status.is_success() {
-        let status =
-            StatusCode::from_u16(upstream_status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-        let _ = response.bytes().await;
-        let detail = format!("upstream returned status {}", upstream_status.as_u16());
-        let decision = finalize(&state, ctx, status, Some(detail), 0, None);
-        return with_request_id(
-            api_error(status, &decision.reason, "upstream_error"),
-            &request_id,
-        );
-    }
-
-    if !stream_requested {
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let status = StatusCode::BAD_GATEWAY;
-                let decision = finalize(
-                    &state,
-                    ctx,
-                    status,
-                    Some(format!("upstream body failed: {err}")),
+    // Queue for a concurrency slot. Higher priority keys go first.
+    let permit = match state
+        .queue
+        .acquire(
+            priority,
+            Duration::from_millis(state.config.limits.queue_timeout_ms),
+        )
+        .await
+    {
+        Ok(permit) => permit,
+        Err(err) => {
+            let retry_after = 1 + state.config.limits.queue_timeout_ms / 1000;
+            let (message, code, wait_ms) = match err {
+                QueueError::Full { waiting, size } => (
+                    format!(
+                        "request queue is full ({waiting} waiting, size {size}); retry after {retry_after} s"
+                    ),
+                    "queue_full",
                     0,
-                    None,
-                );
-                return with_request_id(
-                    api_error(status, &decision.reason, error_code_for(status)),
-                    &request_id,
-                );
+                ),
+                QueueError::Timeout { waited_ms } => (
+                    format!(
+                        "request waited {waited_ms} ms for a free slot and gave up; retry after {retry_after} s"
+                    ),
+                    "queue_timeout",
+                    waited_ms,
+                ),
+            };
+            return reject(
+                &state,
+                &request_id,
+                started,
+                &body,
+                StatusCode::SERVICE_UNAVAILABLE,
+                message,
+                code,
+                Some(retry_after),
+                wait_ms,
+                Some((request_type.as_str(), Vec::new(), Vec::new())),
+            );
+        }
+    };
+
+    let ctx = DecisionContext {
+        request_id: request_id.clone(),
+        alias: alias.clone(),
+        request_type,
+        candidates: outcome.candidates.clone(),
+        skipped: outcome.skipped.clone(),
+        attempts: Vec::new(),
+        backend: None,
+        reason: outcome.reason.clone(),
+        started,
+        wait_ms: permit.waited_ms(),
+        prompt_tokens,
+        cost_per_1k_tokens: 0.0,
+    };
+    execute_with_fallback(
+        state,
+        ctx,
+        permit,
+        outcome,
+        &payload,
+        stream_requested,
+        &request_id,
+    )
+    .await
+}
+
+/// Try the chosen backend, then fall back along the plan with retries and backoff.
+/// Retries happen only before any byte of the response has been sent to the client.
+#[allow(clippy::too_many_arguments)]
+async fn execute_with_fallback(
+    state: Arc<AppState>,
+    mut ctx: DecisionContext,
+    permit: Permit,
+    outcome: RouteOutcome,
+    payload: &Value,
+    stream_requested: bool,
+    request_id: &str,
+) -> Response {
+    let max_attempts = state.config.retry.max_attempts.max(1);
+    let base_backoff = state.config.retry.base_backoff_ms;
+    let max_backoff = state.config.retry.max_backoff_ms;
+    let mut plan_iter = outcome.plan.iter().peekable();
+    let mut attempts: Vec<AttemptRecord> = Vec::new();
+    let mut http_attempts: u32 = 0;
+    let mut last_failure: Option<(StatusCode, String, String)> = None;
+    let alias = ctx.alias.clone();
+
+    while let Some(candidate) = plan_iter.next() {
+        if http_attempts >= max_attempts {
+            break;
+        }
+        let Some(backend) = state.backends.get(candidate).cloned() else {
+            ctx.skipped.push(SkippedEntry {
+                backend: candidate.clone(),
+                reason: "backend is not configured".to_string(),
+            });
+            continue;
+        };
+        let probe = match state
+            .router
+            .registry()
+            .get(candidate)
+            .map(|runtime| runtime.begin_attempt(Instant::now()))
+        {
+            Some(Admission::Allowed { probe }) => probe,
+            Some(Admission::Skip(reason)) => {
+                ctx.skipped.push(SkippedEntry {
+                    backend: candidate.clone(),
+                    reason,
+                });
+                continue;
+            }
+            None => continue,
+        };
+
+        http_attempts += 1;
+        ctx.backend = Some(candidate.clone());
+        ctx.cost_per_1k_tokens = backend.cost_per_1k_tokens;
+        let attempt_started = Instant::now();
+        let url = format!("{}/v1/chat/completions", backend.url.trim_end_matches('/'));
+        let upstream = state
+            .client
+            .post(&url)
+            .timeout(Duration::from_millis(
+                state.config.timeouts.backend_timeout_ms,
+            ))
+            .header(CONTENT_TYPE, "application/json")
+            .json(payload)
+            .send()
+            .await;
+
+        let failure: Option<(StatusCode, String)> = match upstream {
+            Err(err) => {
+                let timed_out = err.is_timeout();
+                let status = if timed_out {
+                    StatusCode::GATEWAY_TIMEOUT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                };
+                let reason = if timed_out {
+                    "request timed out".to_string()
+                } else {
+                    format!("request failed: {}", err.without_url())
+                };
+                record_attempt_failure(&state, candidate, probe);
+                Some((status, reason))
+            }
+            Ok(response) => {
+                let upstream_status = response.status();
+                if !upstream_status.is_success() {
+                    let status = StatusCode::from_u16(upstream_status.as_u16())
+                        .unwrap_or(StatusCode::BAD_GATEWAY);
+                    let _ = response.bytes().await;
+                    let reason = format!("upstream returned status {}", upstream_status.as_u16());
+                    let retryable =
+                        upstream_status.is_server_error() || upstream_status.as_u16() == 429;
+                    if !retryable {
+                        record_attempt_success(&state, candidate, probe, attempt_started);
+                        let latency = attempt_started.elapsed().as_millis() as u64;
+                        attempts.push(AttemptRecord {
+                            backend: candidate.clone(),
+                            outcome: "failed".to_string(),
+                            reason: reason.clone(),
+                            latency_ms: latency,
+                            probe,
+                        });
+                        ctx.attempts = attempts;
+                        finalize(
+                            &state,
+                            ctx,
+                            status,
+                            Some(format!("backend `{candidate}` answered with `{reason}`")),
+                            0,
+                            None,
+                            None,
+                            false,
+                        );
+                        drop(permit);
+                        return with_request_id(
+                            api_error(
+                                status,
+                                &format!("backend `{candidate}` answered: {reason}"),
+                                "upstream_error",
+                            ),
+                            request_id,
+                        );
+                    }
+                    record_attempt_failure(&state, candidate, probe);
+                    Some((StatusCode::BAD_GATEWAY, reason))
+                } else if !stream_requested {
+                    // Read the whole body before replying so a body failure can still retry.
+                    match response.bytes().await {
+                        Err(err) => {
+                            let reason = format!("response body failed: {err}");
+                            record_attempt_failure(&state, candidate, probe);
+                            Some((StatusCode::BAD_GATEWAY, reason))
+                        }
+                        Ok(bytes) => {
+                            let latency = attempt_started.elapsed().as_millis() as u64;
+                            record_attempt_success(&state, candidate, probe, attempt_started);
+                            attempts.push(AttemptRecord {
+                                backend: candidate.clone(),
+                                outcome: "success".to_string(),
+                                reason: "ok".to_string(),
+                                latency_ms: latency,
+                                probe,
+                            });
+                            ctx.attempts = attempts;
+                            ctx.backend = Some(candidate.clone());
+                            let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
+                            let usage_prompt = parsed
+                                .as_ref()
+                                .and_then(|v| v.pointer("/usage/prompt_tokens"))
+                                .and_then(Value::as_u64)
+                                .map(|v| v as u32);
+                            let usage_completion = parsed
+                                .as_ref()
+                                .and_then(|v| v.pointer("/usage/completion_tokens"))
+                                .and_then(Value::as_u64)
+                                .map(|v| v as u32);
+                            let completion = usage_completion.unwrap_or_else(|| {
+                                parsed
+                                    .as_ref()
+                                    .map(router::estimate_completion_tokens)
+                                    .unwrap_or(0)
+                            });
+                            finalize(
+                                &state,
+                                ctx,
+                                StatusCode::OK,
+                                None,
+                                completion,
+                                usage_prompt,
+                                None,
+                                false,
+                            );
+                            drop(permit);
+                            let response = Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "application/json")
+                                .body(Body::from(bytes))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
+                            return with_request_id(response, request_id);
+                        }
+                    }
+                } else {
+                    // Streaming starts here. After the first byte, no retry is allowed.
+                    record_attempt_success(&state, candidate, probe, attempt_started);
+                    ctx.attempts = attempts;
+                    ctx.backend = Some(candidate.clone());
+                    let content_type = response
+                        .headers()
+                        .get(CONTENT_TYPE)
+                        .cloned()
+                        .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+                    return start_stream(
+                        state,
+                        ctx,
+                        permit,
+                        candidate.clone(),
+                        probe,
+                        attempt_started,
+                        http_attempts,
+                        max_attempts,
+                        plan_iter.peek().is_some(),
+                        response,
+                        content_type,
+                        request_id,
+                    );
+                }
             }
         };
-        let parsed: Option<Value> = serde_json::from_slice(&bytes).ok();
-        let usage_prompt = parsed
-            .as_ref()
-            .and_then(|v| v.pointer("/usage/prompt_tokens"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let usage_completion = parsed
-            .as_ref()
-            .and_then(|v| v.pointer("/usage/completion_tokens"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
-        let completion = usage_completion.unwrap_or_else(|| {
-            parsed
-                .as_ref()
-                .map(router::estimate_completion_tokens)
-                .unwrap_or(0)
-        });
-        finalize(&state, ctx, StatusCode::OK, None, completion, usage_prompt);
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(CONTENT_TYPE, "application/json")
-            .body(Body::from(bytes))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-        return with_request_id(response, &request_id);
+
+        if let Some((status, reason)) = failure {
+            attempts.push(AttemptRecord {
+                backend: candidate.clone(),
+                outcome: "failed".to_string(),
+                reason: reason.clone(),
+                latency_ms: attempt_started.elapsed().as_millis() as u64,
+                probe,
+            });
+            last_failure = Some((status, candidate.clone(), reason));
+            let has_next = plan_iter.peek().is_some();
+            // Safe to retry: no byte has been sent to the client yet.
+            if resilience::should_retry(false, http_attempts, max_attempts, has_next) {
+                let delay = resilience::backoff_delay_ms(http_attempts, base_backoff, max_backoff);
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                continue;
+            }
+            break;
+        }
     }
 
-    let content_type = response
-        .headers()
-        .get(CONTENT_TYPE)
-        .cloned()
-        .unwrap_or_else(|| HeaderValue::from_static("text/event-stream"));
+    // Every attempt failed.
+    let (status, _, reason) = last_failure.unwrap_or((
+        StatusCode::BAD_GATEWAY,
+        "none".to_string(),
+        "no backend attempt was made".to_string(),
+    ));
+    ctx.attempts = attempts;
+    let tried = ctx
+        .attempts
+        .iter()
+        .map(|a| format!("{}: {}", a.backend, a.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let message = if tried.is_empty() {
+        format!("no backend could be tried for alias `{alias}`: {reason}")
+    } else {
+        format!("all backends failed for alias `{alias}`: {tried}")
+    };
+    finalize(
+        &state,
+        ctx,
+        status,
+        Some(format!("all attempts failed ({tried})")),
+        0,
+        None,
+        None,
+        false,
+    );
+    drop(permit);
+    with_request_id(api_error(status, &message, "backend_failed"), request_id)
+}
+
+fn record_attempt_failure(state: &AppState, backend: &str, probe: bool) {
+    if let Some(runtime) = state.router.registry().get(backend) {
+        runtime.record_request_failure(Instant::now(), probe);
+    }
+}
+
+fn record_attempt_success(state: &AppState, backend: &str, probe: bool, attempt_started: Instant) {
+    let latency = attempt_started.elapsed().as_millis() as u64;
+    if let Some(runtime) = state.router.registry().get(backend) {
+        runtime.record_request_success(probe, latency);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_stream(
+    state: Arc<AppState>,
+    ctx: DecisionContext,
+    permit: Permit,
+    backend: String,
+    probe: bool,
+    attempt_started: Instant,
+    http_attempts: u32,
+    max_attempts: u32,
+    has_next: bool,
+    response: reqwest::Response,
+    content_type: HeaderValue,
+    request_id: &str,
+) -> Response {
     let stream_state = StreamState {
         upstream: Box::pin(response.bytes_stream()),
         buf: Vec::new(),
@@ -520,9 +875,20 @@ async fn chat_completions(
         usage_completion: None,
         ctx: Some(ctx),
         state: state.clone(),
+        backend,
+        probe,
+        attempt_started,
+        http_attempts,
+        max_attempts,
+        has_next,
+        finished: false,
+        _permit: permit,
     };
     let body_stream = stream::unfold(stream_state, |mut st| async move {
         loop {
+            if st.finished {
+                return None;
+            }
             match st.upstream.next().await {
                 Some(Ok(chunk)) => {
                     consume_sse(
@@ -537,27 +903,71 @@ async fn chat_completions(
                     return Some((Ok::<Bytes, std::io::Error>(chunk), st));
                 }
                 Some(Err(err)) => {
+                    st.finished = true;
+                    let reason = format!(
+                        "backend `{}` stream failed after the first byte: {err}",
+                        st.backend
+                    );
+                    let retry_safe = resilience::should_retry(
+                        true,
+                        st.http_attempts,
+                        st.max_attempts,
+                        st.has_next,
+                    );
+                    let outcome = if retry_safe { "failed" } else { "partial" };
                     if let Some(ctx) = st.ctx.take() {
+                        let completion = st.usage_completion.unwrap_or(0).max(st.completion_tokens);
+                        let attempt = AttemptRecord {
+                            backend: st.backend.clone(),
+                            outcome: outcome.to_string(),
+                            reason: reason.clone(),
+                            latency_ms: st.attempt_started.elapsed().as_millis() as u64,
+                            probe: st.probe,
+                        };
                         finalize(
                             &st.state,
                             ctx,
                             StatusCode::OK,
-                            Some(format!("upstream stream error: {err}")),
-                            st.completion_tokens,
+                            Some(reason.clone()),
+                            completion,
                             None,
+                            Some(attempt),
+                            true,
                         );
                     }
-                    return Some((
-                        Err(std::io::Error::other(
-                            "upstream stream closed with an error",
-                        )),
-                        st,
-                    ));
+                    let event = format!(
+                        "data: {}\n\n",
+                        json!({
+                            "error": {
+                                "message": reason,
+                                "type": "upstream_error",
+                                "code": "partial_failure"
+                            }
+                        })
+                    );
+                    return Some((Ok::<Bytes, std::io::Error>(Bytes::from(event)), st));
                 }
                 None => {
+                    st.finished = true;
                     if let Some(ctx) = st.ctx.take() {
                         let completion = st.usage_completion.unwrap_or(0).max(st.completion_tokens);
-                        finalize(&st.state, ctx, StatusCode::OK, None, completion, None);
+                        let attempt = AttemptRecord {
+                            backend: st.backend.clone(),
+                            outcome: "success".to_string(),
+                            reason: "ok".to_string(),
+                            latency_ms: st.attempt_started.elapsed().as_millis() as u64,
+                            probe: st.probe,
+                        };
+                        finalize(
+                            &st.state,
+                            ctx,
+                            StatusCode::OK,
+                            None,
+                            completion,
+                            None,
+                            Some(attempt),
+                            false,
+                        );
                     }
                     return None;
                 }
@@ -571,7 +981,7 @@ async fn chat_completions(
         .header(CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(body_stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
-    with_request_id(response, &request_id)
+    with_request_id(response, request_id)
 }
 
 type UpstreamStream = Pin<Box<dyn Stream<Item = reqwest::Result<Bytes>> + Send>>;
@@ -583,6 +993,14 @@ struct StreamState {
     usage_completion: Option<u32>,
     ctx: Option<DecisionContext>,
     state: Arc<AppState>,
+    backend: String,
+    probe: bool,
+    attempt_started: Instant,
+    http_attempts: u32,
+    max_attempts: u32,
+    has_next: bool,
+    finished: bool,
+    _permit: Permit,
 }
 
 impl Drop for StreamState {
@@ -593,13 +1011,23 @@ impl Drop for StreamState {
                 .usage_completion
                 .unwrap_or(0)
                 .max(self.completion_tokens);
+            let reason = "stream ended before the upstream finished".to_string();
+            let attempt = AttemptRecord {
+                backend: self.backend.clone(),
+                outcome: "partial".to_string(),
+                reason: reason.clone(),
+                latency_ms: self.attempt_started.elapsed().as_millis() as u64,
+                probe: self.probe,
+            };
             finalize(
                 &self.state,
                 ctx,
                 StatusCode::OK,
-                Some("stream ended before the upstream finished".to_string()),
+                Some(reason),
                 completion,
                 None,
+                Some(attempt),
+                true,
             );
         }
     }

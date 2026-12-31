@@ -23,6 +23,14 @@
     </section>
     <section id="panel" hidden>
       <p id="uptime"></p>
+      <p id="queue"></p>
+      <h2>Backends</h2>
+      <table>
+        <thead>
+          <tr><th>Backend</th><th>State</th><th>Failures in a row</th><th>Failed health checks</th><th>Last health check</th><th>Rolling latency</th><th>Breaker opens</th></tr>
+        </thead>
+        <tbody id="backends"></tbody>
+      </table>
       <h2>Routes</h2>
       <table>
         <thead>
@@ -33,7 +41,7 @@
       <h2>Recent requests</h2>
       <table>
         <thead>
-          <tr><th>Request</th><th>Alias</th><th>Type</th><th>Backend</th><th>Status</th><th>ms</th><th>Tokens</th><th>Cost USD</th><th>Reason</th></tr>
+          <tr><th>Request</th><th>Alias</th><th>Type</th><th>Final backend</th><th>Status</th><th>Total ms</th><th>Wait ms</th><th>Retries</th><th>Tokens</th><th>Cost USD</th><th>Tried and skipped</th></tr>
         </thead>
         <tbody id="decisions"></tbody>
       </table>

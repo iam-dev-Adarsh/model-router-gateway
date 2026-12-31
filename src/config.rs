@@ -44,6 +44,9 @@ pub struct ServerConfig {
 #[serde(deny_unknown_fields)]
 pub struct AuthConfig {
     pub api_keys_env: String,
+    /// Per key name priority from 0 to 9. Higher runs first. Keys not listed use `limits.default_priority`.
+    #[serde(default)]
+    pub key_priorities: HashMap<String, u8>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -52,6 +55,8 @@ pub struct LimitsConfig {
     pub queue_size: u32,
     pub queue_timeout_ms: u64,
     pub default_priority: u8,
+    /// Maximum number of chat requests running at the same time. Extra requests wait in the queue.
+    pub max_concurrent: u32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -174,6 +179,23 @@ impl Config {
 
         // [auth]
         check_env_name("auth.api_keys_env", &self.auth.api_keys_env)?;
+        for (name, priority) in &self.auth.key_priorities {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            {
+                return Err(format!(
+                    "auth.key_priorities: key name `{name}` must use only a-z, 0-9, - and _"
+                ));
+            }
+            check_range(
+                &format!("auth.key_priorities.{name}"),
+                u64::from(*priority),
+                0,
+                9,
+            )?;
+        }
 
         // [limits]
         check_range(
@@ -193,6 +215,12 @@ impl Config {
             u64::from(self.limits.default_priority),
             0,
             9,
+        )?;
+        check_range(
+            "limits.max_concurrent",
+            u64::from(self.limits.max_concurrent),
+            1,
+            100_000,
         )?;
 
         // [timeouts]

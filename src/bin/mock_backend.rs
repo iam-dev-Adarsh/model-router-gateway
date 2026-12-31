@@ -50,10 +50,17 @@ async fn run() -> Result<(), String> {
                         .map_err(|_| "--recover-after-ms must be a whole number".to_string())?,
                 )
             }
+            "--fail-after-chunks" => {
+                options.fail_after_chunks = Some(
+                    value()?
+                        .parse()
+                        .map_err(|_| "--fail-after-chunks must be a whole number".to_string())?,
+                )
+            }
             "--hang" => options.hang = true,
             "--help" | "-h" => {
                 println!(
-                    "usage: mock-backend [--name NAME] [--port PORT] [--latency-ms N] [--error-rate 0..1] [--hang] [--recover-after-ms N] [--chunk-ms N] [--words N]"
+                    "usage: mock-backend [--name NAME] [--port PORT] [--latency-ms N] [--error-rate 0..1] [--hang] [--recover-after-ms N] [--chunk-ms N] [--words N] [--fail-after-chunks N]"
                 );
                 return Ok(());
             }

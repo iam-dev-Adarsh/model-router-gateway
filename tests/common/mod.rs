@@ -11,11 +11,13 @@ admin_password_env = "ROUTER_ADMIN_PASSWORD"
 
 [auth]
 api_keys_env = "ROUTER_API_KEYS"
+key_priorities = { dev = 5, batch = 1 }
 
 [limits]
 queue_size = 64
 queue_timeout_ms = 2000
 default_priority = 3
+max_concurrent = 8
 
 [timeouts]
 backend_timeout_ms = 30000
@@ -64,6 +66,14 @@ weights = { "mock-a" = 3, "mock-b" = 2 }
 "#
     .trim_start()
     .to_string()
+}
+
+/// Sample config with the three mock backend URLs pointed at test servers.
+pub fn sample_config(addrs: &[std::net::SocketAddr; 3]) -> String {
+    let text = include_str!("../../config/router.toml");
+    text.replace("http://127.0.0.1:9001", &format!("http://{}", addrs[0]))
+        .replace("http://127.0.0.1:9002", &format!("http://{}", addrs[1]))
+        .replace("http://127.0.0.1:9003", &format!("http://{}", addrs[2]))
 }
 
 /// Append one extra [[routes]] block to the base config.

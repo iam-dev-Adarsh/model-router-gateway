@@ -1,11 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::http::StatusCode;
 use serde_json::Value;
 
 use crate::config::{BackendConfig, Config, RequestType, RouteConfig};
-use crate::decision::Candidate;
+use crate::decision::{Candidate, SkippedEntry};
+use crate::resilience::{skipped, Availability, BackendRegistry};
 
 /// Result of a routing choice.
 #[derive(Debug, Clone)]
@@ -15,7 +17,12 @@ pub struct RouteOutcome {
     /// Route that was used (may differ when a fallback route is used).
     pub route_type: RequestType,
     pub fallback_route: bool,
+    /// All candidates of the route with their weights.
     pub candidates: Vec<Candidate>,
+    /// Backends that were skipped before choosing, with the reason.
+    pub skipped: Vec<SkippedEntry>,
+    /// Attempt order: the chosen backend first, then the other eligible backends in order.
+    pub plan: Vec<String>,
     pub chosen: String,
     pub reason: String,
 }
@@ -23,21 +30,31 @@ pub struct RouteOutcome {
 #[derive(Debug, Clone)]
 pub enum RouteError {
     UnknownModel(String),
-    NoCandidate(String),
+    NoCandidate {
+        message: String,
+        skipped: Vec<SkippedEntry>,
+    },
 }
 
 impl RouteError {
     pub fn status(&self) -> StatusCode {
         match self {
             RouteError::UnknownModel(_) => StatusCode::NOT_FOUND,
-            RouteError::NoCandidate(_) => StatusCode::SERVICE_UNAVAILABLE,
+            RouteError::NoCandidate { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
     pub fn message(&self) -> &str {
         match self {
             RouteError::UnknownModel(message) => message,
-            RouteError::NoCandidate(message) => message,
+            RouteError::NoCandidate { message, .. } => message,
+        }
+    }
+
+    pub fn skipped(&self) -> &[SkippedEntry] {
+        match self {
+            RouteError::UnknownModel(_) => &[],
+            RouteError::NoCandidate { skipped, .. } => skipped,
         }
     }
 }
@@ -45,8 +62,8 @@ impl RouteError {
 struct Table {
     candidates: Vec<Candidate>,
     current: Vec<i64>,
-    total_weight: i64,
     max_cost_per_1k_tokens: f64,
+    latency_target_ms: u64,
 }
 
 /// Builds the candidate list for a route: alias backends that fit the cost ceiling.
@@ -81,10 +98,12 @@ pub fn build_candidates(
     candidates
 }
 
-/// Deterministic smooth weighted round robin across the route candidates.
+/// Routes requests: cost ceiling, breaker and health state, latency target, then
+/// deterministic smooth weighted round robin across the eligible candidates.
 pub struct Router {
     aliases: HashMap<String, Vec<String>>,
     tables: Mutex<HashMap<(String, RequestType), Table>>,
+    registry: Arc<BackendRegistry>,
 }
 
 impl Router {
@@ -104,15 +123,14 @@ impl Router {
         for route in &config.routes {
             let alias_backends = aliases.get(&route.alias).cloned().unwrap_or_default();
             let candidates = build_candidates(route, &alias_backends, &backends);
-            let total_weight = candidates.iter().map(|c| i64::from(c.weight)).sum();
             let current = vec![0i64; candidates.len()];
             tables.insert(
                 (route.alias.clone(), route.request_type),
                 Table {
                     candidates,
                     current,
-                    total_weight,
                     max_cost_per_1k_tokens: route.max_cost_per_1k_tokens,
+                    latency_target_ms: route.latency_target_ms,
                 },
             );
         }
@@ -120,13 +138,28 @@ impl Router {
         Router {
             aliases,
             tables: Mutex::new(tables),
+            registry: Arc::new(BackendRegistry::from_config(config)),
         }
+    }
+
+    pub fn registry(&self) -> &Arc<BackendRegistry> {
+        &self.registry
     }
 
     pub fn choose(
         &self,
         alias: &str,
         request_type: RequestType,
+    ) -> Result<RouteOutcome, RouteError> {
+        self.choose_at(alias, request_type, Instant::now())
+    }
+
+    /// Same as `choose`, with an explicit clock for tests.
+    pub fn choose_at(
+        &self,
+        alias: &str,
+        request_type: RequestType,
+        now: Instant,
     ) -> Result<RouteOutcome, RouteError> {
         if !self.aliases.contains_key(alias) {
             return Err(RouteError::UnknownModel(format!(
@@ -145,33 +178,127 @@ impl Router {
         let key = if fallback_route { fallback } else { exact };
 
         let Some(table) = tables.get_mut(&key) else {
-            return Err(RouteError::NoCandidate(format!(
-                "alias `{alias}` has no route for request type `{}`",
-                request_type.as_str()
-            )));
+            return Err(RouteError::NoCandidate {
+                message: format!(
+                    "alias `{alias}` has no route for request type `{}`",
+                    request_type.as_str()
+                ),
+                skipped: Vec::new(),
+            });
         };
 
         if table.candidates.is_empty() {
-            return Err(RouteError::NoCandidate(format!(
-                "alias `{alias}`: every backend costs more than the ceiling {:.4} per 1k tokens for request type {}",
-                table.max_cost_per_1k_tokens,
-                key.1.as_str()
-            )));
+            return Err(RouteError::NoCandidate {
+                message: format!(
+                    "alias `{alias}`: every backend costs more than the ceiling {:.4} per 1k tokens for request type {}",
+                    table.max_cost_per_1k_tokens,
+                    key.1.as_str()
+                ),
+                skipped: Vec::new(),
+            });
         }
 
-        // Smooth weighted round robin.
-        let mut best = 0usize;
-        let mut best_value = i64::MIN;
+        let mut skipped_entries: Vec<SkippedEntry> = Vec::new();
+        let mut available: Vec<usize> = Vec::new();
         for (i, candidate) in table.candidates.iter().enumerate() {
-            table.current[i] += i64::from(candidate.weight);
-            if table.current[i] > best_value {
-                best_value = table.current[i];
-                best = i;
+            let availability = match self.registry.get(&candidate.backend) {
+                Some(runtime) => runtime.check_availability(now),
+                None => Availability::Skip("backend is not configured".to_string()),
+            };
+            match availability {
+                Availability::Available { .. } => available.push(i),
+                Availability::Skip(reason) => {
+                    skipped_entries.push(skipped(&candidate.backend, reason));
+                }
             }
         }
-        table.current[best] -= table.total_weight;
 
-        let chosen = table.candidates[best].backend.clone();
+        if available.is_empty() {
+            let detail = skipped_entries
+                .iter()
+                .map(|s| format!("{}: {}", s.backend, s.reason))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(RouteError::NoCandidate {
+                message: format!("alias `{alias}`: no backend available ({detail})"),
+                skipped: skipped_entries,
+            });
+        }
+
+        // Latency target: skip backends over the route target unless every available one is over it.
+        let target = table.latency_target_ms;
+        let latency_of = |index: usize| -> u64 {
+            self.registry
+                .get(&table.candidates[index].backend)
+                .map(|runtime| runtime.rolling_latency_ms())
+                .unwrap_or(0)
+        };
+        let mut within_target: Vec<usize> = Vec::new();
+        let mut over_target: Vec<(usize, u64)> = Vec::new();
+        for &index in &available {
+            let latency = latency_of(index);
+            if latency > target {
+                over_target.push((index, latency));
+            } else {
+                within_target.push(index);
+            }
+        }
+
+        let (chosen_index, all_over, chosen_latency) = if within_target.is_empty() {
+            // Every available candidate is over the target: pick the lowest latency.
+            let best = available
+                .iter()
+                .copied()
+                .min_by_key(|&index| (latency_of(index), index))
+                .unwrap_or(available[0]);
+            (best, true, latency_of(best))
+        } else {
+            for (index, latency) in &over_target {
+                skipped_entries.push(skipped(
+                    &table.candidates[*index].backend,
+                    format!("rolling latency {latency} ms is over target {target} ms"),
+                ));
+            }
+            // Smooth weighted round robin over the candidates within the target.
+            let total_weight: i64 = within_target
+                .iter()
+                .map(|&index| i64::from(table.candidates[index].weight))
+                .sum();
+            let mut best = within_target[0];
+            let mut best_value = i64::MIN;
+            for &index in &within_target {
+                table.current[index] += i64::from(table.candidates[index].weight);
+                if table.current[index] > best_value {
+                    best_value = table.current[index];
+                    best = index;
+                }
+            }
+            table.current[best] -= total_weight;
+            (best, false, latency_of(best))
+        };
+
+        let chosen = table.candidates[chosen_index].backend.clone();
+        let mut plan = vec![chosen.clone()];
+        if all_over {
+            let mut rest: Vec<(u64, usize)> = available
+                .iter()
+                .copied()
+                .filter(|&index| index != chosen_index)
+                .map(|index| (latency_of(index), index))
+                .collect();
+            rest.sort();
+            plan.extend(
+                rest.iter()
+                    .map(|(_, index)| table.candidates[*index].backend.clone()),
+            );
+        } else {
+            for &index in &within_target {
+                if index != chosen_index {
+                    plan.push(table.candidates[index].backend.clone());
+                }
+            }
+        }
+
         let weights_text = table
             .candidates
             .iter()
@@ -187,8 +314,15 @@ impl Router {
         } else {
             format!("route={}, ", key.1.as_str())
         };
+        let pick_note = if all_over {
+            format!(
+                "all candidates are over the latency target {target} ms, picked lowest latency {chosen_latency} ms ({chosen})"
+            )
+        } else {
+            format!("picked {chosen} by weighted round robin (weights: {weights_text})")
+        };
         let reason = format!(
-            "{route_note}request_type={}, picked {chosen} by weighted round robin (weights: {weights_text})",
+            "{route_note}request_type={}, {pick_note}",
             request_type.as_str()
         );
 
@@ -197,6 +331,8 @@ impl Router {
             route_type: key.1,
             fallback_route,
             candidates: table.candidates.clone(),
+            skipped: skipped_entries,
+            plan,
             chosen,
             reason,
         })

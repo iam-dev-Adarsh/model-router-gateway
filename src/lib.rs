@@ -1,6 +1,9 @@
 pub mod auth;
 pub mod config;
 pub mod decision;
+pub mod health;
 pub mod mock;
+pub mod queue;
+pub mod resilience;
 pub mod router;
 pub mod server;
