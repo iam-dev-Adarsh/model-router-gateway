@@ -1,0 +1,66 @@
+# Start the gateway plus three mock backends with one command:
+#   docker compose up --build
+# Gateway: http://127.0.0.1:8080  (admin page at /admin, metrics at /metrics)
+
+services:
+  mock-a:
+    build: .
+    image: model-router-gateway:local
+    command: ["/app/mock-backend", "--name", "mock-a", "--port", "9001"]
+    expose:
+      - "9001"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9001/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
+
+  mock-b:
+    build: .
+    image: model-router-gateway:local
+    command: ["/app/mock-backend", "--name", "mock-b", "--port", "9002"]
+    expose:
+      - "9002"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9002/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
+
+  mock-c:
+    build: .
+    image: model-router-gateway:local
+    command: ["/app/mock-backend", "--name", "mock-c", "--port", "9003"]
+    expose:
+      - "9003"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9003/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 2s
+
+  gateway:
+    build: .
+    image: model-router-gateway:local
+    command: ["/app/gateway", "--config", "/app/config/router.docker.toml"]
+    depends_on:
+      mock-a:
+        condition: service_healthy
+      mock-b:
+        condition: service_healthy
+      mock-c:
+        condition: service_healthy
+    environment:
+      ROUTER_API_KEYS: "local-dev-key-1:dev,local-dev-key-2:batch"
+      ROUTER_ADMIN_PASSWORD: "change-me-admin"
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 3s

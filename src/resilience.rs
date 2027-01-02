@@ -52,6 +52,7 @@ pub struct BackendSnapshot {
     pub state: String,
     pub failures: u32,
     pub health_failures: u32,
+    pub health_failures_total: u64,
     pub max_failures: u32,
     pub breaker_opens: u64,
     pub last_check_ms: Option<u128>,
@@ -67,6 +68,7 @@ struct Inner {
     state: BreakerState,
     consecutive_failures: u32,
     health_failures: u32,
+    health_failures_total: u64,
     breaker_opens: u64,
     open_until: Option<Instant>,
     open_duration_ms: u64,
@@ -95,6 +97,7 @@ impl BackendRuntime {
                 state: BreakerState::Closed,
                 consecutive_failures: 0,
                 health_failures: 0,
+                health_failures_total: 0,
                 breaker_opens: 0,
                 open_until: None,
                 open_duration_ms: config.open_ms,
@@ -253,6 +256,7 @@ impl BackendRuntime {
             }
         } else {
             inner.health_failures += 1;
+            inner.health_failures_total += 1;
             match inner.state {
                 BreakerState::Closed => self.open(&mut inner, now),
                 BreakerState::Open => {
@@ -299,6 +303,7 @@ impl BackendRuntime {
             state: inner.state.as_str().to_string(),
             failures: inner.consecutive_failures,
             health_failures: inner.health_failures,
+            health_failures_total: inner.health_failures_total,
             max_failures: self.max_failures,
             breaker_opens: inner.breaker_opens,
             last_check_ms: inner.last_check_ms,

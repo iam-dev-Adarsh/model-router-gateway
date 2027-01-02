@@ -35,7 +35,11 @@ pub struct AttemptRecord {
 /// Routing decision record for one request.
 #[derive(Debug, Clone, Serialize)]
 pub struct RoutingDecision {
+    /// Time the request started, in epoch milliseconds.
+    pub ts_ms: u64,
     pub request_id: String,
+    /// Name of the API key that sent the request.
+    pub key: String,
     pub alias: String,
     pub request_type: String,
     pub candidates: Vec<Candidate>,
@@ -53,6 +57,8 @@ pub struct RoutingDecision {
     pub cost_usd: f64,
     pub status: u16,
     pub partial: bool,
+    /// True when the request was rejected because the key was over a limit.
+    pub rate_limited: bool,
 }
 
 #[derive(Serialize)]
@@ -60,6 +66,7 @@ struct LogLine<'a> {
     ts_ms: u128,
     event: &'static str,
     request_id: &'a str,
+    key: &'a str,
     alias: &'a str,
     backend: Option<&'a str>,
     reason: &'a str,
@@ -68,6 +75,7 @@ struct LogLine<'a> {
     wait_ms: u64,
     retries: u32,
     partial: bool,
+    rate_limited: bool,
     tokens: u32,
     prompt_tokens: u32,
     completion_tokens: u32,
@@ -84,6 +92,7 @@ impl RoutingDecision {
             ts_ms: now_ms(),
             event: "request",
             request_id: &self.request_id,
+            key: &self.key,
             alias: &self.alias,
             backend: self.backend.as_deref(),
             reason: &self.reason,
@@ -92,6 +101,7 @@ impl RoutingDecision {
             wait_ms: self.wait_ms,
             retries: self.retries,
             partial: self.partial,
+            rate_limited: self.rate_limited,
             tokens: self.total_tokens,
             prompt_tokens: self.prompt_tokens,
             completion_tokens: self.completion_tokens,
@@ -109,6 +119,11 @@ pub fn now_ms() -> u128 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default()
+}
+
+/// Epoch milliseconds as u64. Used for decision timestamps, limit windows and usage days.
+pub fn now_epoch_ms() -> u64 {
+    now_ms().min(u128::from(u64::MAX)) as u64
 }
 
 /// Bounded in-process list of the most recent routing decisions.

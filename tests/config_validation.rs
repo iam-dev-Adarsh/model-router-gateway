@@ -447,8 +447,96 @@ max_backoff_ms = 1000
 
 [routing]
 long_context_tokens = 4000
+
+[rate_limits]
+requests_per_minute = 60
+tokens_per_minute = 60000
+daily_token_quota = 500000
 "#;
     expect_rejected(text, &["backends: at least one"]);
+}
+
+#[test]
+fn sample_config_file_is_valid_docker_variant() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/router.docker.toml");
+    let config = Config::load(&path).expect("config/router.docker.toml must be valid");
+    assert_eq!(config.backends.len(), 3);
+    assert_eq!(config.server.host, "0.0.0.0");
+    assert_eq!(config.backends[0].url, "http://mock-a:9001");
+    assert_eq!(
+        config
+            .rate_limits
+            .keys
+            .get("batch")
+            .and_then(|k| k.requests_per_minute),
+        Some(10)
+    );
+}
+
+#[test]
+fn sample_config_rate_limits_are_loaded() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config/router.toml");
+    let config = Config::load(&path).expect("config/router.toml must be valid");
+    assert_eq!(config.rate_limits.requests_per_minute, 60);
+    assert_eq!(config.rate_limits.tokens_per_minute, 60000);
+    assert_eq!(config.rate_limits.daily_token_quota, 500000);
+    let dev = config.rate_limits.keys.get("dev").expect("dev override");
+    assert_eq!(dev.requests_per_minute, Some(120));
+    assert_eq!(dev.tokens_per_minute, Some(120000));
+    assert_eq!(dev.daily_token_quota, Some(1000000));
+    let batch = config
+        .rate_limits
+        .keys
+        .get("batch")
+        .expect("batch override");
+    assert_eq!(batch.requests_per_minute, Some(10));
+    assert_eq!(batch.tokens_per_minute, Some(5000));
+    assert_eq!(batch.daily_token_quota, Some(20000));
+}
+
+#[test]
+fn rejects_bad_rate_limit_requests_per_minute() {
+    expect_bad(
+        "requests_per_minute = 60",
+        "requests_per_minute = 0",
+        &["rate_limits.requests_per_minute", "1 and 1000000"],
+    );
+}
+
+#[test]
+fn rejects_bad_rate_limit_tokens_per_minute() {
+    expect_bad(
+        "tokens_per_minute = 60000",
+        "tokens_per_minute = 0",
+        &["rate_limits.tokens_per_minute", "1 and 1000000000"],
+    );
+}
+
+#[test]
+fn rejects_bad_rate_limit_daily_quota() {
+    expect_bad(
+        "daily_token_quota = 500000",
+        "daily_token_quota = 0",
+        &["rate_limits.daily_token_quota", "1 and 1000000000000"],
+    );
+}
+
+#[test]
+fn rejects_bad_rate_limit_override_value() {
+    expect_bad(
+        "requests_per_minute = 120",
+        "requests_per_minute = 0",
+        &["rate_limits.keys.dev.requests_per_minute", "1 and 1000000"],
+    );
+}
+
+#[test]
+fn rejects_bad_rate_limit_override_key_name() {
+    expect_bad(
+        "[rate_limits.keys.dev]",
+        "[rate_limits.keys.\"Bad Name\"]",
+        &["rate_limits.keys", "key name", "Bad Name"],
+    );
 }
 
 #[test]

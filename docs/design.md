@@ -1,4 +1,4 @@
-# Design: Model Router Gateway, Days 1 and 2
+# Design: Model Router Gateway, Days 1 to 3
 
 ## 1. What this service is
 
@@ -24,7 +24,16 @@ Delivered on Day 2:
 - Bounded queue with per-key priority, `Retry-After` on overload, and logged wait time.
 - Admin status and page with per backend health, breaker state, failures, latency and open count.
 
-Days 3 to 5 add per-key rate limits and quotas, routing policy refinements, Prometheus metrics, dashboard charts, chaos tests, and the Docker and Docker Compose package.
+Delivered on Day 3:
+
+- Per-key limits from config: requests per minute, tokens per minute and a daily token quota, checked before any backend is picked, with 429, `Retry-After` and a JSON body naming the key, the limit and the reset time.
+- Cost tracking per key and per backend: tokens in and out, cost from `cost_per_1k_tokens`, totals since start plus one bucket per UTC day, shown in `/admin/api/status`.
+- Prometheus text metrics on `GET /metrics`, written by hand with no extra crate.
+- Admin dashboard upgrade: cost per key and backend, key limits, queue bars, per backend requests per minute, error rate, traffic split and the last 20 decisions with a one line reason.
+- Chaos scripts under `scripts/` for backend failure, breaker cycle, queue fill and rate limit.
+- Multi-stage `Dockerfile` and `docker-compose.yml` with the gateway and three mocks, sample config and healthchecks.
+
+Day 4 adds routing policy refinements and more chaos tests.
 
 ## 2. Why Rust
 
@@ -54,7 +63,9 @@ Fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
+| `ts_ms` | number | Time the request started, in epoch milliseconds. |
 | `request_id` | string | Unique id for this request, also sent as `x-request-id`. |
+| `key` | string | Name of the API key that sent the request, or `unknown` when auth failed. |
 | `alias` | string | Model alias from the request body (`model` field). |
 | `request_type` | string | `chat`, `long_context` or `tool_use`. |
 | `candidates` | list of `{backend, weight}` | Backends of the route with the weight used for selection. |
@@ -72,6 +83,7 @@ Fields:
 | `cost_usd` | number | `total_tokens / 1000 * cost_per_1k_tokens` of the final backend, rounded to 8 decimals. |
 | `status` | number | HTTP status returned to the client. A partial stream failure keeps 200 because headers were already sent. |
 | `partial` | bool | True when a stream failed after the first byte reached the client. |
+| `rate_limited` | bool | True when the request was rejected with 429 because the key was over a limit. `backend` is null and `attempts` is empty. |
 
 Log line shape (one line per request on stdout):
 
@@ -146,6 +158,17 @@ TOML file. Unknown fields are rejected (parse error with line number). Parse err
 | Field | Type | Rule | Error names |
 | --- | --- | --- | --- |
 | `long_context_tokens` | integer | 1 to 10000000. Prompt token estimate above this value selects the `long_context` request type. | `routing.long_context_tokens` |
+
+### `[rate_limits]`
+
+Defaults for every key, plus optional per key overrides.
+
+| Field | Type | Rule | Error names |
+| --- | --- | --- | --- |
+| `requests_per_minute` | integer | 1 to 1000000. Allowed requests per fixed aligned minute window. | `rate_limits.requests_per_minute` |
+| `tokens_per_minute` | integer | 1 to 1000000000. Allowed total tokens (prompt plus completion) per minute window. | `rate_limits.tokens_per_minute` |
+| `daily_token_quota` | integer | 1 to 1000000000000. Allowed total tokens per UTC day window. | `rate_limits.daily_token_quota` |
+| `keys` | table of name to table | Optional. Key name uses `a-z`, `0-9`, `-`, `_`. Each entry has optional `requests_per_minute`, `tokens_per_minute`, `daily_token_quota` with the same ranges. Unset fields use the defaults. | `rate_limits.keys.<name>.<field>` |
 
 ### `[[backends]]`, one table per backend, at least one required
 
@@ -281,12 +304,13 @@ Before any backend call, a request must take a concurrency slot. At most `limits
 | Method and path | Auth | Response |
 | --- | --- | --- |
 | `GET /healthz` | none | `{"status":"ok","service":"model-router-gateway"}` |
+| `GET /metrics` | none | Prometheus text format metrics (section 20). |
 | `GET /v1/models` | `Authorization: Bearer <api key>` | OpenAI style model list; ids are alias names. |
 | `POST /v1/chat/completions` | `Authorization: Bearer <api key>` | OpenAI chat-completions JSON, or SSE when `stream: true`. |
 | `GET /admin` | none for the static page | Login form; data comes from `/admin/api/status`. |
 | `GET /admin/api/status` | HTTP Basic, `admin_user` + env password | Uptime, aliases, routes, per backend health and breaker state, queue state, recent decisions. |
 
-Errors use `{"error":{"message":...,"type":"invalid_request_error","code":...}}` with codes `invalid_api_key`, `invalid_request`, `model_not_found`, `no_backend`, `queue_full`, `queue_timeout`, `backend_failed`, `upstream_error`, `upstream_timeout`. Queue responses also carry `Retry-After`.
+Errors use `{"error":{"message":...,"type":"invalid_request_error","code":...}}` with codes `invalid_api_key`, `invalid_request`, `model_not_found`, `no_backend`, `queue_full`, `queue_timeout`, `backend_failed`, `upstream_error`, `upstream_timeout`. Queue responses also carry `Retry-After`. Rate limited responses use `type: rate_limit_error`, `code: rate_limited` and the fields in section 18, with `Retry-After`.
 
 Streaming: the gateway passes upstream SSE bytes through unchanged and parses `data:` events as they pass to count completion tokens (one per non-empty `delta.content` or `delta.tool_calls`). If the stream includes a usage chunk, its `completion_tokens` wins. The decision and log line are written when the stream ends, breaks or is closed.
 
@@ -310,7 +334,16 @@ Streaming: the gateway passes upstream SSE bytes through unchanged and parses `d
 | `open_remaining_ms` | Time left while open. Zero otherwise. |
 | `probe_in_flight` | True while a half-open probe is running. |
 
-The response also has `queue` (`active`, `waiting`, `max_concurrent`, `queue_size`) and `decisions` with the fields from section 4. The admin page shows plain tables: Backends (state, failures, last health check, rolling latency, breaker opens), Routes, and Recent requests (final backend, status, total ms, wait ms, retries, tokens, cost, tried and skipped with reasons).
+The response also has:
+
+- `stats`: last 60 seconds of traffic. `window_s` is 60, `requests_in_window` is the decision count, and `backends` holds one entry per backend in config order with `name`, `requests_per_minute` (attempts in the last minute), `errors`, `error_rate`, `traffic_share` (share of successful 200 non-partial requests) and `avg_latency_ms`.
+- `limits`: one entry per configured or seen key with `key`, `limits` (`requests_per_minute`, `tokens_per_minute`, `daily_token_quota`), `used_requests`, `used_tokens`, `used_daily_tokens`, `minute_reset_at_ms` and `day_reset_at_ms`.
+- `usage`: `since_start`, `by_key`, `by_backend` and `days`, each with `requests`, `tokens_in`, `tokens_out`, `cost_usd`. `by_key` entries add `key`, `by_backend` entries add `backend`, `days` entries add `day` as `YYYY-MM-DD` in UTC.
+- `queue` (`active`, `waiting`, `max_concurrent`, `queue_size`) and `decisions` with the fields from section 4.
+
+Each backend entry also has `health_failures_total`, the count of failed health checks since start. They are not reset when the breaker closes.
+
+The admin page shows plain tables and simple CSS bars: queue depth, backends (state, latency, requests per minute, error rate, traffic split), last minute traffic bars, cost and tokens per key, per backend and per UTC day, key limits, the last 20 requests (newest first) with the routing reason on one line, and the routes.
 
 ## 15. Mock backend binary
 
@@ -340,7 +373,10 @@ Endpoints:
 | `src/queue.rs` | Bounded concurrency slots with priority queue and wait timeout. |
 | `src/router.rs` | Request classification, token estimate, candidate build, breaker and latency filters, weighted round robin. |
 | `src/decision.rs` | Decision record, log line, bounded in-process decision log. |
-| `src/server.rs` | Axum app, API handlers, queue, retry and fallback loop, proxy and SSE pass-through, admin endpoints. |
+| `src/limits.rs` | Per key rate limit windows (requests, tokens, daily quota) with an injectable clock. |
+| `src/usage.rs` | Cost and token totals by key, by backend and by UTC day. |
+| `src/metrics.rs` | Hand written Prometheus text metrics registry and render. |
+| `src/server.rs` | Axum app, API handlers, limit check, queue, retry and fallback loop, proxy and SSE pass-through, admin and metrics endpoints. |
 | `src/mock.rs` | Mock backend app, control endpoints, streaming generator and stream failure mode. |
 | `src/bin/gateway.rs` | Gateway entry point and argument parsing. |
 | `src/bin/mock_backend.rs` | Mock backend entry point and flag parsing. |
@@ -348,4 +384,74 @@ Endpoints:
 
 ## 17. Logging
 
-Request logs are one JSON object per line on stdout; startup messages go to stderr. Each line has `ts_ms`, `event`, `request_id`, `alias`, `backend`, `reason`, `status`, `ms`, `wait_ms`, `retries`, `partial`, `tokens`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `skipped`, `attempts` and `fallbacks_tried`. The gateway keeps the last 500 decisions in memory for the admin page.
+Request logs are one JSON object per line on stdout; startup messages go to stderr. Each line has `ts_ms`, `event`, `request_id`, `key`, `alias`, `backend`, `reason`, `status`, `ms`, `wait_ms`, `retries`, `partial`, `rate_limited`, `tokens`, `prompt_tokens`, `completion_tokens`, `cost_usd`, `skipped`, `attempts` and `fallbacks_tried`. The gateway keeps the last 500 decisions in memory for the admin page.
+
+## 18. Limit rules
+
+Each API key has three limits: `requests_per_minute`, `tokens_per_minute` and `daily_token_quota`. Values come from `[rate_limits]` defaults, overridden per key name by `[rate_limits.keys.<name>]`. Limits apply to the key name from `ROUTER_API_KEYS` (for example `dev` or `batch`), not to the secret key value.
+
+The limit check runs after auth, JSON parse, alias read, request classification and prompt estimate, and before routing (`Router::choose`) and before the queue. A rejected request never reaches a backend and never takes a concurrency slot.
+
+Window arithmetic is fixed and aligned, in epoch milliseconds (UTC):
+
+- Minute window: `index = now_ms / 60000`. Counts reset when `now_ms / 60000` changes. Reset time is `(index + 1) * 60000`.
+- Day window: `index = now_ms / 86400000`. Counts reset at 00:00 UTC. Reset time is `(index + 1) * 86400000`.
+- `Retry-After` in seconds: `ceil((reset_at_ms - now_ms) / 1000)`, at least 1.
+
+Every `Limiter` method takes `now_ms` as a parameter, so tests use any clock without sleeping.
+
+Check order and counting:
+
+1. `requests_per_minute`: reject when `requests this minute >= limit`.
+2. `tokens_per_minute`: reject when `tokens this minute >= limit`.
+3. `daily_token_quota`: reject when `tokens this UTC day >= limit`.
+4. When all pass, the request count for this minute goes up by one.
+
+Tokens are debited when the request finishes with status 200, through `Limiter::record_tokens`: total tokens (prompt plus partial stream tokens) go to the minute and day counters. A request that fails or is rate limited counts no tokens. A rejected request does not take a request slot.
+
+Response on rejection, HTTP 429:
+
+- Header `Retry-After: <seconds>`.
+- Body `{"error":{"message":"key `<key>` is over its <limit> limit (<value text>, used <used>); resets at <reset_at_ms> ms (in <retry_after> s)","type":"rate_limit_error","code":"rate_limited","key":"<key>","limit":"requests_per_minute|tokens_per_minute|daily_token_quota","limit_value":<n>,"used":<n>,"window":"minute|day","reset_at_ms":<ms>,"retry_after":<seconds>}}`.
+- Decision record: `status: 429`, `rate_limited: true`, `key` set, `backend: null`, `attempts: []`, `candidates: []`, `reason` equal to the message above. The JSON log line has `"rate_limited":true`.
+- Metric `router_rate_limited_total{key,limit}` goes up by one.
+
+Limits are checked in memory. A restart clears the counters.
+
+## 19. Cost model
+
+Token counts:
+
+- Prompt tokens: `prompt_tokens` from the upstream `usage` when present, else the gateway estimate from the request body (characters / 4 plus message framing plus tool JSON size, at least 1).
+- Completion tokens: upstream `usage.completion_tokens` when present, else tokens counted from the response (one per non-empty SSE content or tool call delta for streams, characters / 4 for non-stream bodies).
+- Total tokens: prompt plus completion.
+
+Cost per request: `round8(total_tokens / 1000 * cost_per_1k_tokens)` where `cost_per_1k_tokens` is the final backend's value. Failures and rejections cost 0.
+
+`UsageTracker::record(ts_ms, key, backend, tokens_in, tokens_out, cost_usd)` runs once per finished request with status 200 (including partial streams) and updates three maps:
+
+- `by_key[key]`
+- `by_backend[backend]`
+- `by_day[YYYY-MM-DD]` with the day from `ts_ms` in UTC
+
+Each entry keeps `requests`, `tokens_in`, `tokens_out`, `cost_usd`; costs are rounded to 8 decimals on each add. `since_start` is the sum over keys. The snapshot is returned as `usage` in `/admin/api/status`. Totals are in memory and restart at zero.
+
+## 20. Metrics
+
+`GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4; charset=utf-8`) with no auth. The registry is in `src/metrics.rs`. HELP and TYPE lines are always printed, even before any sample exists.
+
+| Metric | Type | Labels | Meaning |
+| --- | --- | --- | --- |
+| `router_requests_total` | counter | `route`, `backend`, `status` | Finished chat requests by alias, final backend (`none` when rejected) and HTTP status. |
+| `router_request_duration_seconds` | histogram | `route` | Request time from start to response end in seconds. Buckets: 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30. |
+| `router_tokens_total` | counter | `key`, `backend`, `kind` | Tokens for finished 200 requests, `kind` is `prompt` or `completion`. |
+| `router_cost_usd_total` | counter | `key`, `backend` | Cost in USD for finished 200 requests. |
+| `router_breaker_state` | gauge | `backend` | 0 closed, 1 half-open, 2 open, read from the breaker snapshot at scrape time. |
+| `router_breaker_opens_total` | counter | `backend` | Times the breaker opened, from the breaker snapshot. |
+| `router_health_check_failures_total` | counter | `backend` | Failed active health checks since start. Never resets. |
+| `router_queue_depth` | gauge | `state` | `active` running requests and `waiting` queued requests, read at scrape time. |
+| `router_queue_wait_seconds` | histogram | none | Time in seconds a request waited for a concurrency slot. Buckets: 0, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5. |
+| `router_retries_total` | counter | `route`, `backend` | Failed attempts before the final attempt, by route and failed backend (`fallbacks_tried`). |
+| `router_rate_limited_total` | counter | `key`, `limit` | Requests rejected with 429 by key and limit name. |
+
+Counters for a request move when the decision is emitted: after the reply body is read for non-stream requests, or when the stream ends, breaks or is closed for streams. Queue rejection and rate limit decisions move the counters at once. Label values are escaped for backslash, double quote and newline.

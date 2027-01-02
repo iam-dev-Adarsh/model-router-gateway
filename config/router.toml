@@ -31,6 +31,21 @@ max_backoff_ms = 1000
 [routing]
 long_context_tokens = 4000
 
+[rate_limits]
+requests_per_minute = 60
+tokens_per_minute = 60000
+daily_token_quota = 500000
+
+[rate_limits.keys.dev]
+requests_per_minute = 120
+tokens_per_minute = 120000
+daily_token_quota = 1000000
+
+[rate_limits.keys.batch]
+requests_per_minute = 10
+tokens_per_minute = 5000
+daily_token_quota = 20000
+
 [[backends]]
 name = "mock-a"
 url = "http://127.0.0.1:9001"

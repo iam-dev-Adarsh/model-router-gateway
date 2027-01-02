@@ -26,6 +26,7 @@ pub struct Config {
     pub timeouts: TimeoutsConfig,
     pub retry: RetryConfig,
     pub routing: RoutingConfig,
+    pub rate_limits: RateLimitsConfig,
     pub backends: Vec<BackendConfig>,
     pub aliases: Vec<AliasConfig>,
     pub routes: Vec<RouteConfig>,
@@ -78,6 +79,26 @@ pub struct RetryConfig {
 #[serde(deny_unknown_fields)]
 pub struct RoutingConfig {
     pub long_context_tokens: u32,
+}
+
+/// Per key usage limits. Values here are the defaults for every key;
+/// `keys` holds optional overrides per key name.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitsConfig {
+    pub requests_per_minute: u32,
+    pub tokens_per_minute: u64,
+    pub daily_token_quota: u64,
+    #[serde(default)]
+    pub keys: HashMap<String, KeyLimitOverride>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyLimitOverride {
+    pub requests_per_minute: Option<u32>,
+    pub tokens_per_minute: Option<u64>,
+    pub daily_token_quota: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -271,6 +292,61 @@ impl Config {
             1,
             10_000_000,
         )?;
+
+        // [rate_limits]
+        check_range(
+            "rate_limits.requests_per_minute",
+            u64::from(self.rate_limits.requests_per_minute),
+            1,
+            1_000_000,
+        )?;
+        check_range(
+            "rate_limits.tokens_per_minute",
+            self.rate_limits.tokens_per_minute,
+            1,
+            1_000_000_000,
+        )?;
+        check_range(
+            "rate_limits.daily_token_quota",
+            self.rate_limits.daily_token_quota,
+            1,
+            1_000_000_000_000,
+        )?;
+        for (name, limits) in &self.rate_limits.keys {
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+            {
+                return Err(format!(
+                    "rate_limits.keys: key name `{name}` must use only a-z, 0-9, - and _"
+                ));
+            }
+            if let Some(value) = limits.requests_per_minute {
+                check_range(
+                    &format!("rate_limits.keys.{name}.requests_per_minute"),
+                    u64::from(value),
+                    1,
+                    1_000_000,
+                )?;
+            }
+            if let Some(value) = limits.tokens_per_minute {
+                check_range(
+                    &format!("rate_limits.keys.{name}.tokens_per_minute"),
+                    value,
+                    1,
+                    1_000_000_000,
+                )?;
+            }
+            if let Some(value) = limits.daily_token_quota {
+                check_range(
+                    &format!("rate_limits.keys.{name}.daily_token_quota"),
+                    value,
+                    1,
+                    1_000_000_000_000,
+                )?;
+            }
+        }
 
         // [[backends]]
         if self.backends.is_empty() {

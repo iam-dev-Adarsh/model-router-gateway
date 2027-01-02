@@ -23,27 +23,80 @@
     </section>
     <section id="panel" hidden>
       <p id="uptime"></p>
+
+      <h2>Queue depth</h2>
+      <div class="bars" id="queue-bars"></div>
       <p id="queue"></p>
-      <h2>Backends</h2>
+
+      <h2>Backends: state, latency, requests / min, error rate, traffic split</h2>
       <table>
         <thead>
-          <tr><th>Backend</th><th>State</th><th>Failures in a row</th><th>Failed health checks</th><th>Last health check</th><th>Rolling latency</th><th>Breaker opens</th></tr>
+          <tr>
+            <th>Backend</th><th>State</th><th>Avg latency</th><th>Rolling latency</th>
+            <th>Requests / min</th><th>Error rate</th><th>Traffic split</th>
+            <th>Health</th><th>Failures in a row</th><th>Breaker opens</th><th>Health failures total</th>
+          </tr>
         </thead>
         <tbody id="backends"></tbody>
       </table>
+
+      <h2>Last minute traffic</h2>
+      <div class="bars" id="traffic-bars"></div>
+
+      <h2>Cost and tokens per key</h2>
+      <table>
+        <thead>
+          <tr><th>Key</th><th>Requests</th><th>Tokens in</th><th>Tokens out</th><th>Cost USD</th><th>Cost share</th></tr>
+        </thead>
+        <tbody id="usage-keys"></tbody>
+      </table>
+
+      <h2>Cost and tokens per backend</h2>
+      <table>
+        <thead>
+          <tr><th>Backend</th><th>Requests</th><th>Tokens in</th><th>Tokens out</th><th>Cost USD</th><th>Cost share</th></tr>
+        </thead>
+        <tbody id="usage-backends"></tbody>
+      </table>
+
+      <h2>Usage per UTC day</h2>
+      <table>
+        <thead>
+          <tr><th>Day</th><th>Requests</th><th>Tokens in</th><th>Tokens out</th><th>Cost USD</th></tr>
+        </thead>
+        <tbody id="usage-days"></tbody>
+      </table>
+
+      <h2>Key limits</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Key</th><th>Requests / min</th><th>Tokens / min</th><th>Daily quota</th>
+            <th>Used requests</th><th>Used tokens this minute</th><th>Used tokens today</th>
+            <th>Minute resets</th><th>Day resets</th>
+          </tr>
+        </thead>
+        <tbody id="limits"></tbody>
+      </table>
+
+      <h2>Last 20 requests</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Time</th><th>Request</th><th>Key</th><th>Alias</th><th>Type</th>
+            <th>Final backend</th><th>Status</th><th>Total ms</th><th>Wait ms</th>
+            <th>Retries</th><th>Tokens</th><th>Cost USD</th><th>Routing reason (one line)</th>
+          </tr>
+        </thead>
+        <tbody id="decisions"></tbody>
+      </table>
+
       <h2>Routes</h2>
       <table>
         <thead>
           <tr><th>Alias</th><th>Request type</th><th>Cost ceiling</th><th>Latency target</th><th>Weights</th></tr>
         </thead>
         <tbody id="routes"></tbody>
-      </table>
-      <h2>Recent requests</h2>
-      <table>
-        <thead>
-          <tr><th>Request</th><th>Alias</th><th>Type</th><th>Final backend</th><th>Status</th><th>Total ms</th><th>Wait ms</th><th>Retries</th><th>Tokens</th><th>Cost USD</th><th>Tried and skipped</th></tr>
-        </thead>
-        <tbody id="decisions"></tbody>
       </table>
       <button id="refresh" type="button">Refresh</button>
     </section>

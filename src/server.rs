@@ -22,11 +22,14 @@ use serde_json::{json, Value};
 use crate::auth::RuntimeAuth;
 use crate::config::{BackendConfig, Config, RequestType};
 use crate::decision::{
-    now_ms, AttemptRecord, Candidate, DecisionLog, RoutingDecision, SkippedEntry,
+    now_epoch_ms, now_ms, AttemptRecord, Candidate, DecisionLog, RoutingDecision, SkippedEntry,
 };
+use crate::limits::{KeyLimits, LimitRejection, Limiter};
+use crate::metrics::Metrics;
 use crate::queue::{Permit, QueueError, Scheduler};
 use crate::resilience::{self, Admission};
 use crate::router::{self, RouteError, RouteOutcome, Router};
+use crate::usage::UsageTracker;
 
 const ADMIN_HTML: &str = include_str!("../static/index.html");
 const ADMIN_CSS: &str = include_str!("../static/style.css");
@@ -40,6 +43,9 @@ pub struct AppState {
     pub client: reqwest::Client,
     pub auth: RuntimeAuth,
     pub queue: Scheduler,
+    pub limiter: Limiter,
+    pub usage: UsageTracker,
+    pub metrics: Metrics,
     backends: HashMap<String, BackendConfig>,
     request_counter: AtomicU64,
     started: Instant,
@@ -74,6 +80,9 @@ impl AppState {
             client,
             auth,
             queue,
+            limiter: Limiter::new(),
+            usage: UsageTracker::new(),
+            metrics: Metrics::new(),
             backends,
             request_counter: AtomicU64::new(0),
             started: Instant::now(),
@@ -89,6 +98,7 @@ impl AppState {
 pub fn build_app(state: Arc<AppState>) -> AxumRouter {
     AxumRouter::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics_endpoint))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/admin", get(admin_index))
@@ -121,6 +131,7 @@ fn error_code_for(status: StatusCode) -> &'static str {
         StatusCode::NOT_FOUND => "model_not_found",
         StatusCode::BAD_REQUEST => "invalid_request",
         StatusCode::SERVICE_UNAVAILABLE => "no_backend",
+        StatusCode::TOO_MANY_REQUESTS => "rate_limited",
         StatusCode::GATEWAY_TIMEOUT => "upstream_timeout",
         StatusCode::BAD_GATEWAY => "upstream_error",
         _ => "request_failed",
@@ -187,6 +198,17 @@ async fn healthz() -> Json<Value> {
     Json(json!({"status": "ok", "service": "model-router-gateway"}))
 }
 
+async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
+    let backends = state.router.registry().snapshots(Instant::now());
+    let queue = state.queue.snapshot();
+    let body = state.metrics.render(&backends, &queue);
+    (
+        [(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
 async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err((status, message)) = check_api_key(&state, &headers) {
         return api_error(status, &message, error_code_for(status));
@@ -223,6 +245,61 @@ async fn admin_js() -> Response {
         .into_response()
 }
 
+/// Last minute traffic per backend: requests, errors, error rate, traffic share and average latency.
+fn backend_window_stats(decisions: &[RoutingDecision], names: &[String], now_ms: u64) -> Value {
+    let window_ms = 60_000u64;
+    let mut stats: HashMap<&str, (u64, u64, u64, u64, u64)> = HashMap::new();
+    let mut total_ok = 0u64;
+    let mut in_window = 0u64;
+    for decision in decisions {
+        if now_ms.saturating_sub(decision.ts_ms) > window_ms {
+            continue;
+        }
+        in_window += 1;
+        for attempt in &decision.attempts {
+            let entry = stats.entry(attempt.backend.as_str()).or_default();
+            entry.0 += 1;
+            if attempt.outcome != "success" {
+                entry.1 += 1;
+            }
+            entry.3 += attempt.latency_ms;
+            entry.4 += 1;
+        }
+        if decision.status == 200
+            && !decision.partial
+            && decision
+                .backend
+                .as_deref()
+                .is_some_and(|backend| decision.attempts.iter().any(|a| a.backend == backend))
+        {
+            if let Some(backend) = decision.backend.as_deref() {
+                stats.entry(backend).or_default().2 += 1;
+                total_ok += 1;
+            }
+        }
+    }
+    let per_backend: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            let (requests, errors, ok, latency_sum, latency_n) =
+                stats.get(name.as_str()).copied().unwrap_or((0, 0, 0, 0, 0));
+            json!({
+                "name": name,
+                "requests_per_minute": requests,
+                "errors": errors,
+                "error_rate": if requests > 0 { errors as f64 / requests as f64 } else { 0.0 },
+                "traffic_share": if total_ok > 0 { ok as f64 / total_ok as f64 } else { 0.0 },
+                "avg_latency_ms": latency_sum.checked_div(latency_n).unwrap_or(0)
+            })
+        })
+        .collect();
+    json!({
+        "window_s": 60,
+        "requests_in_window": in_window,
+        "backends": per_backend
+    })
+}
+
 async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(response) = check_admin(&state, &headers) {
         return response;
@@ -246,15 +323,25 @@ async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
             })
         })
         .collect();
-    let backends = state.router.registry().snapshots(Instant::now());
+    let now = Instant::now();
+    let now_ms = now_epoch_ms();
+    let backends = state.router.registry().snapshots(now);
+    let backend_names: Vec<String> = config.backends.iter().map(|b| b.name.clone()).collect();
+    let decisions = state.decisions.recent();
+    let stats = backend_window_stats(&decisions, &backend_names, now_ms);
+    let limits = state.limiter.snapshot(now_ms, &config.rate_limits);
+    let usage = state.usage.snapshot();
     Json(json!({
         "gateway": "model-router-gateway",
         "uptime_s": state.started.elapsed().as_secs(),
         "aliases": aliases,
         "routes": routes,
         "backends": backends,
+        "stats": stats,
+        "limits": limits,
+        "usage": usage,
         "queue": state.queue.snapshot(),
-        "decisions": state.decisions.recent()
+        "decisions": decisions
     }))
     .into_response()
 }
@@ -262,7 +349,9 @@ async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 /// Context kept while one chat request is routed and proxied.
 #[derive(Clone)]
 struct DecisionContext {
+    ts_ms: u64,
     request_id: String,
+    key: String,
     alias: String,
     request_type: RequestType,
     candidates: Vec<Candidate>,
@@ -274,6 +363,38 @@ struct DecisionContext {
     wait_ms: u64,
     prompt_tokens: u32,
     cost_per_1k_tokens: f64,
+}
+
+/// Store the decision, write the log line and move the metrics, usage and limit counters.
+fn emit_decision(state: &AppState, decision: RoutingDecision) -> RoutingDecision {
+    state.metrics.observe_request(&decision);
+    if decision.status == 200 && !decision.rate_limited {
+        if let Some(backend) = &decision.backend {
+            state.usage.record(
+                decision.ts_ms,
+                &decision.key,
+                backend,
+                decision.prompt_tokens,
+                decision.completion_tokens,
+                decision.cost_usd,
+            );
+            state.limiter.record_tokens(
+                &decision.key,
+                u64::from(decision.total_tokens),
+                decision.ts_ms,
+            );
+            state.metrics.observe_tokens_cost(
+                &decision.key,
+                backend,
+                decision.prompt_tokens,
+                decision.completion_tokens,
+                decision.cost_usd,
+            );
+        }
+    }
+    state.decisions.record(decision.clone());
+    println!("{}", decision.log_line());
+    decision
 }
 
 /// Build the routing decision, store it and write the JSON log line.
@@ -299,7 +420,6 @@ fn finalize(
     if let Some(attempt) = final_attempt {
         attempts.push(attempt);
     }
-    // Backends that failed before the final attempt.
     let fallbacks_tried: Vec<String> = attempts
         .iter()
         .take(attempts.len().saturating_sub(1))
@@ -312,7 +432,9 @@ fn finalize(
         None => ctx.reason.clone(),
     };
     let decision = RoutingDecision {
+        ts_ms: ctx.ts_ms,
         request_id: ctx.request_id,
+        key: ctx.key,
         alias: ctx.alias,
         request_type: ctx.request_type.as_str().to_string(),
         candidates: ctx.candidates,
@@ -330,10 +452,21 @@ fn finalize(
         cost_usd,
         status: status.as_u16(),
         partial,
+        rate_limited: false,
     };
-    state.decisions.record(decision.clone());
-    println!("{}", decision.log_line());
-    decision
+    emit_decision(state, decision)
+}
+
+fn alias_from_body(body: &[u8]) -> String {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(|m| m.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// Record and log a chat request that was rejected before any backend was called.
@@ -343,22 +476,15 @@ fn reject(
     request_id: &str,
     started: Instant,
     body: &[u8],
+    key: &str,
     status: StatusCode,
     reason: String,
     code: &str,
     retry_after_s: Option<u64>,
     wait_ms: u64,
+    rate_limited: bool,
     extra: Option<(&str, Vec<AttemptRecord>, Vec<SkippedEntry>)>,
 ) -> Response {
-    let alias = serde_json::from_slice::<Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("model")
-                .and_then(|m| m.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "unknown".to_string());
     let (request_type, attempts, skipped, backend) = match extra {
         Some((request_type, attempts, skipped)) => {
             let backend = attempts.last().map(|a| a.backend.clone());
@@ -366,9 +492,12 @@ fn reject(
         }
         None => ("unknown".to_string(), Vec::new(), Vec::new(), None),
     };
+    let ts_ms = now_epoch_ms().saturating_sub(started.elapsed().as_millis() as u64);
     let decision = RoutingDecision {
+        ts_ms,
         request_id: request_id.to_string(),
-        alias,
+        key: key.to_string(),
+        alias: alias_from_body(body),
         request_type,
         candidates: Vec::new(),
         skipped,
@@ -385,9 +514,9 @@ fn reject(
         cost_usd: 0.0,
         status: status.as_u16(),
         partial: false,
+        rate_limited,
     };
-    state.decisions.record(decision.clone());
-    println!("{}", decision.log_line());
+    emit_decision(state, decision);
     let mut response = api_error(status, &reason, code);
     if let Some(seconds) = retry_after_s {
         let _ = response.headers_mut().insert(
@@ -396,6 +525,67 @@ fn reject(
                 .unwrap_or_else(|_| HeaderValue::from_static("1")),
         );
     }
+    response
+}
+
+/// 429 response for a key over its limit. Names the key, the limit and the reset time.
+#[allow(clippy::too_many_arguments)]
+fn rate_limit_reject(
+    state: &AppState,
+    request_id: &str,
+    started: Instant,
+    alias: &str,
+    key: &str,
+    request_type: RequestType,
+    rejection: &LimitRejection,
+) -> Response {
+    state.metrics.inc_rate_limited(key, rejection.kind.as_str());
+    let reason = rejection.message(key);
+    let ts_ms = now_epoch_ms().saturating_sub(started.elapsed().as_millis() as u64);
+    let decision = RoutingDecision {
+        ts_ms,
+        request_id: request_id.to_string(),
+        key: key.to_string(),
+        alias: alias.to_string(),
+        request_type: request_type.as_str().to_string(),
+        candidates: Vec::new(),
+        skipped: Vec::new(),
+        attempts: Vec::new(),
+        backend: None,
+        reason: reason.clone(),
+        fallbacks_tried: Vec::new(),
+        retries: 0,
+        latency_ms: started.elapsed().as_millis() as u64,
+        wait_ms: 0,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        total_tokens: 0,
+        cost_usd: 0.0,
+        status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        partial: false,
+        rate_limited: true,
+    };
+    emit_decision(state, decision);
+    let payload = json!({
+        "error": {
+            "message": reason,
+            "type": "rate_limit_error",
+            "code": "rate_limited",
+            "key": key,
+            "limit": rejection.kind.as_str(),
+            "limit_value": rejection.limit,
+            "used": rejection.used,
+            "window": rejection.kind.window(),
+            "reset_at_ms": rejection.reset_at_ms,
+            "retry_after": rejection.retry_after_s
+        }
+    });
+    let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(payload)).into_response();
+    let _ = response.headers_mut().insert(
+        RETRY_AFTER,
+        HeaderValue::from_str(&rejection.retry_after_s.to_string())
+            .unwrap_or_else(|_| HeaderValue::from_static("1")),
+    );
     response
 }
 
@@ -422,11 +612,13 @@ async fn chat_completions(
                 &request_id,
                 started,
                 &body,
+                "unknown",
                 status,
                 message,
                 error_code_for(status),
                 None,
                 0,
+                false,
                 None,
             );
         }
@@ -447,11 +639,13 @@ async fn chat_completions(
                 &request_id,
                 started,
                 &body,
+                &key_name,
                 StatusCode::BAD_REQUEST,
                 format!("invalid JSON body: {err}"),
                 "invalid_request",
                 None,
                 0,
+                false,
                 None,
             );
         }
@@ -467,11 +661,13 @@ async fn chat_completions(
             &request_id,
             started,
             &body,
+            &key_name,
             StatusCode::BAD_REQUEST,
             "missing required string field `model`".to_string(),
             "invalid_request",
             None,
             0,
+            false,
             None,
         );
     };
@@ -482,6 +678,20 @@ async fn chat_completions(
         .unwrap_or(false);
     let request_type = router::classify_request(&payload, state.config.routing.long_context_tokens);
     let prompt_tokens = router::estimate_prompt_tokens(&payload);
+
+    // Per key limits are checked before any backend is picked.
+    let limits = KeyLimits::for_key(&state.config.rate_limits, &key_name);
+    if let Err(rejection) = state.limiter.check(&key_name, &limits, now_epoch_ms()) {
+        return rate_limit_reject(
+            &state,
+            &request_id,
+            started,
+            &alias,
+            &key_name,
+            request_type,
+            &rejection,
+        );
+    }
 
     let outcome = match state.router.choose(&alias, request_type) {
         Ok(outcome) => outcome,
@@ -498,11 +708,13 @@ async fn chat_completions(
                 &request_id,
                 started,
                 &body,
+                &key_name,
                 status,
                 err.message().to_string(),
                 code,
                 None,
                 0,
+                false,
                 extra,
             );
         }
@@ -541,18 +753,23 @@ async fn chat_completions(
                 &request_id,
                 started,
                 &body,
+                &key_name,
                 StatusCode::SERVICE_UNAVAILABLE,
                 message,
                 code,
                 Some(retry_after),
                 wait_ms,
+                false,
                 Some((request_type.as_str(), Vec::new(), Vec::new())),
             );
         }
     };
 
+    let ts_ms = now_epoch_ms().saturating_sub(started.elapsed().as_millis() as u64);
     let ctx = DecisionContext {
+        ts_ms,
         request_id: request_id.clone(),
+        key: key_name,
         alias: alias.clone(),
         request_type,
         candidates: outcome.candidates.clone(),
@@ -565,6 +782,7 @@ async fn chat_completions(
         prompt_tokens,
         cost_per_1k_tokens: 0.0,
     };
+
     execute_with_fallback(
         state,
         ctx,
