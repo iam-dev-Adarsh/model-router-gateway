@@ -34,6 +34,7 @@ use crate::session::{
 };
 use crate::usage::UsageTracker;
 
+const LANDING_HTML: &str = include_str!("../static/landing.html");
 const ADMIN_HTML: &str = include_str!("../static/index.html");
 const ADMIN_CSS: &str = include_str!("../static/style.css");
 const ADMIN_JS: &str = include_str!("../static/app.js");
@@ -242,6 +243,7 @@ impl AppState {
 
 pub fn build_app(state: Arc<AppState>) -> AxumRouter {
     AxumRouter::new()
+        .route("/", get(landing_page))
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_endpoint))
         .route("/v1/models", get(list_models))
@@ -383,6 +385,11 @@ async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
         })
         .collect();
     Json(json!({"object": "list", "data": data})).into_response()
+}
+
+/// Public landing page at the root path. Same page for every visitor.
+async fn landing_page() -> Response {
+    Html(LANDING_HTML).into_response()
 }
 
 async fn admin_index(State(state): State<Arc<AppState>>) -> Response {

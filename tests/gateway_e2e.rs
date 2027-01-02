@@ -357,6 +357,29 @@ async fn admin_status_requires_login_cookie() {
 }
 
 #[tokio::test]
+async fn root_landing_page_is_served_without_auth() {
+    let stack = start_stack().await;
+    let response = stack
+        .client
+        .get(format!("{}/", stack.gateway))
+        .send()
+        .await
+        .expect("root");
+    assert_eq!(response.status().as_u16(), 200);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(content_type.starts_with("text/html"), "{content_type}");
+    let body = response.text().await.expect("html");
+    assert!(body.contains("Model Router Gateway"), "{body}");
+    assert!(body.contains("/healthz"), "{body}");
+    assert!(body.contains("href=\"/admin\""), "{body}");
+}
+
+#[tokio::test]
 async fn admin_page_is_served() {
     let stack = start_stack().await;
     let response = stack

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Model Router Gateway</title>
+  <link rel="stylesheet" href="/admin/style.css">
+  <style>
+    .lead { color: var(--muted); max-width: 720px; margin: 16px 0 8px; }
+    .health { font-size: 14px; margin: 8px 0 0; }
+    .health .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+    .health.ok .dot { background: var(--good); }
+    .health.ok #health-text { color: var(--good); }
+    .health.down .dot { background: var(--bad); }
+    .health.down #health-text { color: var(--bad); }
+    .routes { max-width: 720px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 24px; }
+    .actions a {
+      display: inline-block;
+      background: var(--accent);
+      color: #081018;
+      text-decoration: none;
+      font-weight: 600;
+      border-radius: 6px;
+      padding: 8px 14px;
+    }
+    .actions a.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--line); }
+    .actions a:hover { filter: brightness(1.1); }
+    code { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Model Router Gateway</h1>
+    <span id="status"></span>
+  </header>
+  <main>
+    <p class="lead">OpenAI-compatible router with health checks, fallbacks, circuit breakers and Prometheus metrics.</p>
+    <p class="health" id="health"><span class="dot"></span>Service status: <span id="health-text">checking...</span></p>
+
+    <h2>Routes</h2>
+    <table class="routes">
+      <thead>
+        <tr><th>Route</th><th>What it does</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><code>GET /v1/models</code></td><td>Lists the model aliases. Needs an API key.</td></tr>
+        <tr><td><code>POST /v1/chat/completions</code></td><td>Routes chat requests to a healthy backend. Supports streaming.</td></tr>
+        <tr><td><code>GET /metrics</code></td><td>Prometheus metrics for backends, queue and usage.</td></tr>
+        <tr><td><code>GET /admin</code></td><td>Admin dashboard with backends, queue, limits and recent requests.</td></tr>
+      </tbody>
+    </table>
+
+    <div class="actions">
+      <a href="/admin">Open admin dashboard</a>
+      <a class="secondary" href="https://github.com/iam-dev-Adarsh/model-router-gateway">GitHub repository</a>
+    </div>
+  </main>
+  <script>
+    (function () {
+      var box = document.getElementById("health");
+      var text = document.getElementById("health-text");
+      fetch("/healthz")
+        .then(function (response) {
+          if (!response.ok) throw new Error("bad status");
+          return response.json();
+        })
+        .then(function (data) {
+          var state = data && data.status === "ok" ? "ok" : "down";
+          text.textContent = state;
+          box.className = "health " + state;
+        })
+        .catch(function () {
+          text.textContent = "down";
+          box.className = "health down";
+        });
+    })();
+  </script>
+</body>
+</html>
