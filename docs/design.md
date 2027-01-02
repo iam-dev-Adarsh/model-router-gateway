@@ -1,4 +1,4 @@
-# Design: Model Router Gateway, Days 1 to 3
+# Design: Model Router Gateway, Days 1 to 4
 
 ## 1. What this service is
 
@@ -33,7 +33,14 @@ Delivered on Day 3:
 - Chaos scripts under `scripts/` for backend failure, breaker cycle, queue fill and rate limit.
 - Multi-stage `Dockerfile` and `docker-compose.yml` with the gateway and three mocks, sample config and healthchecks.
 
-Day 4 adds routing policy refinements and more chaos tests.
+Delivered on Day 4:
+
+- Config hot reload on SIGHUP: validate the file first, apply routes, backends and rate limit keys without a restart, reject a bad file with one log line and keep the running config. In-flight requests keep the config they started with.
+- Secrets from the environment only: `ROUTER_API_KEYS`, `ROUTER_ADMIN_PASSWORD` and optional `ROUTER_KEY_<BACKEND_NAME>` for backend API keys. The admin page and its API answer 503 with a clear reason when the admin password is missing.
+- Admin session: login sets a signed HttpOnly cookie with an expiry, login tries are limited to 5 per minute per IP with 429 after, logout clears the cookie.
+- Structured JSON logs: one line per request, plus one line per config reload and per breaker state change. The request id is echoed in the `X-Request-Id` response header.
+- Reliability run script `scripts/load_run.sh` and its saved output `docs/load-run.md`.
+- Docker Compose reads secrets from the shell or from a gitignored `.env`, and `.env.example` lists placeholder values.
 
 ## 2. Why Rust
 
@@ -64,7 +71,7 @@ Fields:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `ts_ms` | number | Time the request started, in epoch milliseconds. |
-| `request_id` | string | Unique id for this request, also sent as `x-request-id`. |
+| `request_id` | string | Request id. The client `X-Request-Id` header wins when it is 1 to 64 chars of `a-z A-Z 0-9 - _ .`; else the gateway makes one (`req-<hex>-<hex>`). Always echoed in the `X-Request-Id` response header. |
 | `key` | string | Name of the API key that sent the request, or `unknown` when auth failed. |
 | `alias` | string | Model alias from the request body (`model` field). |
 | `request_type` | string | `chat`, `long_context` or `tool_use`. |
@@ -304,11 +311,13 @@ Before any backend call, a request must take a concurrency slot. At most `limits
 | Method and path | Auth | Response |
 | --- | --- | --- |
 | `GET /healthz` | none | `{"status":"ok","service":"model-router-gateway"}` |
+| `POST /admin/api/login` | JSON `{user, password}` | Checks credentials and sets the signed `router_admin` cookie. 401 on wrong credentials, 429 with `Retry-After` after 5 tries per IP in a minute, 503 when the admin password env var is missing. |
+| `POST /admin/api/logout` | none | Clears the `router_admin` cookie with `Max-Age=0`. |
 | `GET /metrics` | none | Prometheus text format metrics (section 20). |
 | `GET /v1/models` | `Authorization: Bearer <api key>` | OpenAI style model list; ids are alias names. |
 | `POST /v1/chat/completions` | `Authorization: Bearer <api key>` | OpenAI chat-completions JSON, or SSE when `stream: true`. |
 | `GET /admin` | none for the static page | Login form; data comes from `/admin/api/status`. |
-| `GET /admin/api/status` | HTTP Basic, `admin_user` + env password | Uptime, aliases, routes, per backend health and breaker state, queue state, recent decisions. |
+| `GET /admin/api/status` | `router_admin` session cookie | Config generation, uptime, aliases, routes, per backend health and breaker state, stats, limits, usage, queue state, recent decisions. 401 without a valid cookie, 503 when the admin password env var is missing. |
 
 Errors use `{"error":{"message":...,"type":"invalid_request_error","code":...}}` with codes `invalid_api_key`, `invalid_request`, `model_not_found`, `no_backend`, `queue_full`, `queue_timeout`, `backend_failed`, `upstream_error`, `upstream_timeout`. Queue responses also carry `Retry-After`. Rate limited responses use `type: rate_limit_error`, `code: rate_limited` and the fields in section 18, with `Retry-After`.
 
@@ -372,7 +381,8 @@ Endpoints:
 | `src/health.rs` | Background active health check loop for one backend. |
 | `src/queue.rs` | Bounded concurrency slots with priority queue and wait timeout. |
 | `src/router.rs` | Request classification, token estimate, candidate build, breaker and latency filters, weighted round robin. |
-| `src/decision.rs` | Decision record, log line, bounded in-process decision log. |
+| `src/decision.rs` | Decision record, request log line, `log_event` for reload and breaker lines, bounded in-process decision log. |
+| `src/session.rs` | SHA-256 and HMAC-SHA256, signed admin session cookie, cookie parsing, login rate limiter. |
 | `src/limits.rs` | Per key rate limit windows (requests, tokens, daily quota) with an injectable clock. |
 | `src/usage.rs` | Cost and token totals by key, by backend and by UTC day. |
 | `src/metrics.rs` | Hand written Prometheus text metrics registry and render. |
@@ -455,3 +465,70 @@ Each entry keeps `requests`, `tokens_in`, `tokens_out`, `cost_usd`; costs are ro
 | `router_rate_limited_total` | counter | `key`, `limit` | Requests rejected with 429 by key and limit name. |
 
 Counters for a request move when the decision is emitted: after the reply body is read for non-stream requests, or when the stream ends, breaks or is closed for streams. Queue rejection and rate limit decisions move the counters at once. Label values are escaped for backslash, double quote and newline.
+
+## 21. Config hot reload
+
+On `SIGHUP` the gateway reads the config file it started with (`--config` or `ROUTER_CONFIG`), validates it with the same rules as start, and applies it to the next request. No restart and no dropped connections.
+
+- What is rebuilt: routes, aliases, backends, backend URLs, timeouts, retry settings, routing thresholds and rate limit defaults and key overrides. Rate limit counters, usage totals, metrics, decision history, admin sessions and queue capacity stay as they are.
+- The new config becomes a new `RuntimeConfig` with generation N+1 in an `RwLock<Arc<RuntimeConfig>>`. Each request takes one snapshot at the start and uses that snapshot for routing, backend URLs, backend keys, timeouts, retry settings and limit values. An in-flight request keeps the snapshot it started with, so a reload never changes it.
+- A new router and backend registry are built for the new generation. Old health tasks stop when the generation changes; new health tasks start for the new backends.
+- Invalid file (bad TOML or a failed field rule): the running config stays. The gateway writes one JSON log line with `event: config_reload`, `result: rejected`, the current `generation`, the `path` and the `reason`, then keeps serving. The error is also returned to the caller of `AppState::reload`.
+- Valid file: one JSON log line with `event: config_reload`, `result: applied`, the new `generation`, `path`, `backends`, `aliases` and `routes` counts.
+- If the gateway was built without a config path (`AppState::new` in tests), `reload()` returns an error and does nothing. `AppState::reload_from(path)` always takes an explicit path.
+- `config_generation` is shown in `/admin/api/status` and in the admin page header.
+
+The signal handler lives in `src/bin/gateway.rs` (`tokio::signal::unix::signal(SignalKind::hangup())`). Send it by hand with `kill -HUP <gateway pid>`.
+
+## 22. Secrets from the environment
+
+No secret is stored in a committed file. `config/router.toml` names the environment variables; it never holds their values.
+
+| Environment variable | Required | Used for |
+| --- | --- | --- |
+| Variable named by `auth.api_keys_env` (sample: `ROUTER_API_KEYS`) | Yes | Client API keys, `KEY:NAME` pairs. Missing or invalid stops start. |
+| Variable named by `server.admin_password_env` (sample: `ROUTER_ADMIN_PASSWORD`) | No | Admin page password, at least 8 characters. When missing or short, the gateway still serves `/v1/*`, `/healthz` and `/metrics`, but `/admin`, `/admin/api/login`, `/admin/api/logout` and `/admin/api/status` answer 503 with the reason `admin is disabled: environment variable \`ROUTER_ADMIN_PASSWORD\` is not set or is shorter than 8 characters`. |
+| `ROUTER_KEY_<BACKEND_NAME>` for each backend (name upper case, `-` changed to `_`, for example `ROUTER_KEY_MOCK_A`) | No | Optional backend API key. When set, the gateway sends `Authorization: Bearer <value>` to that backend on chat requests. When unset, no Authorization header is added. Read at start and at each reload. |
+
+`docker-compose.yml` passes `ROUTER_API_KEYS`, `ROUTER_ADMIN_PASSWORD` and the three `ROUTER_KEY_*` values from the shell or from `.env` in the repo root. `.env` is gitignored; `.env.example` lists placeholder values. Copy it with `cp .env.example .env` and set real values before `docker compose up --build`.
+
+## 23. Admin session
+
+- `POST /admin/api/login` takes `{user, password}` and compares both with the configured `server.admin_user` and the env admin password using constant time comparison.
+- On success the response sets `router_admin=<v1>.<expiry_unix_s>.<hex HMAC-SHA256>; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=28800`. The default lifetime is 8 hours (28800 s). `Expires` is not sent; `Max-Age` carries the expiry.
+- The signature is HMAC-SHA256 over `v1.<expiry>` with a per-process key (SHA-256 of the admin password, start time and process id). A restart invalidates old cookies. The HTTP layer is plain HTTP, so the cookie is not marked `Secure`; put TLS in front in a real deployment.
+- Every admin API call checks the cookie: format, expiry (`expiry > now`) and signature in constant time. No cookie, a tampered cookie or an expired cookie gets 401 with code `unauthorized`.
+- `POST /admin/api/logout` answers 200 and sets `router_admin=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0`.
+- Login rate limit: `LoginLimiter` counts tries per client IP in the current aligned minute window. The first 5 tries get the normal answer (200 or 401). The 6th and later tries in that minute get 429 with `Retry-After` (seconds to the next minute) and error code `too_many_attempts`, even with the right password. A new minute starts a fresh count. Counters are in memory per process.
+- The admin page JavaScript posts to `/admin/api/login`, then loads `/admin/api/status` with the cookie; it no longer stores credentials in `sessionStorage` and no longer sends Basic auth.
+
+## 24. Structured logs
+
+All log lines go to stdout, one JSON object per line. Startup text goes to stderr.
+
+Request line (`event: request`), one per chat request, including rejected ones:
+
+| Field | Meaning |
+| --- | --- |
+| `ts_ms` | Time the line was written, epoch milliseconds. |
+| `request_id` | Request id, also echoed in the `X-Request-Id` response header. |
+| `key` | API key name, or `unknown` when auth failed. |
+| `route` | Alias used (same value as `alias`). |
+| `alias`, `request_type` | Model alias and classified request type. |
+| `backend` | Final backend, or null. |
+| `attempts` | List of `{backend, outcome, reason, latency_ms, probe}`. |
+| `retries` | Failed attempts before the final attempt. |
+| `fallbacks_tried` | Backends that failed before the final attempt. |
+| `status` | HTTP status returned to the client. |
+| `tokens`, `prompt_tokens`, `completion_tokens` | Token counts. |
+| `cost_usd` | Cost of the request. |
+| `latency_ms` | Total time from request start to response end in ms. |
+| `reason` | Routing reason or rejection reason. |
+| `wait_ms`, `partial`, `rate_limited`, `skipped` | Queue wait, partial stream flag, limit flag, skipped backends. |
+
+Other events:
+
+- `event: config_reload`: `result` (`applied` or `rejected`), `generation`, `path`; on apply `backends`, `aliases`, `routes`; on reject `reason`. One line per SIGHUP, or per `reload` call.
+- `event: breaker_change`: `backend`, `from`, `to` (`closed`, `open`, `half-open`), `reason` (`request failures reached max_failures`, `probe failed`, `probe succeeded`, `health check failed`, `health check probe ok`, `open wait elapsed`, `health check ok after open wait`), `breaker_opens`. One line per state change.
+
+Log lines are covered by tests that run the real gateway binary and read its stdout: `tests/day4_logs.rs`.

@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json::json;
 
 use crate::config::{BackendConfig, Config};
-use crate::decision::{now_ms, SkippedEntry};
+use crate::decision::{log_event, now_ms, SkippedEntry};
 
 /// Number of recent request latencies used for the rolling mean.
 pub const LATENCY_WINDOW: usize = 20;
@@ -116,6 +117,20 @@ impl BackendRuntime {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Log one breaker state change as a structured JSON line.
+    fn log_change(&self, from: &str, to: BreakerState, reason: &str, breaker_opens: u64) {
+        log_event(
+            "breaker_change",
+            json!({
+                "backend": self.name,
+                "from": from,
+                "to": to.as_str(),
+                "reason": reason,
+                "breaker_opens": breaker_opens
+            }),
+        );
+    }
+
     /// Move an expired open breaker to half-open.
     fn refresh(&self, inner: &mut Inner, now: Instant) {
         if inner.state == BreakerState::Open {
@@ -124,6 +139,12 @@ impl BackendRuntime {
                     inner.state = BreakerState::HalfOpen;
                     inner.open_until = None;
                     inner.probe_in_flight = false;
+                    self.log_change(
+                        "open",
+                        BreakerState::HalfOpen,
+                        "open wait elapsed",
+                        inner.breaker_opens,
+                    );
                 }
             }
         }
@@ -172,37 +193,60 @@ impl BackendRuntime {
         }
     }
 
-    fn close(&self, inner: &mut Inner) {
+    fn close(&self, inner: &mut Inner, reason: &str) {
+        let from = inner.state;
         inner.state = BreakerState::Closed;
         inner.open_until = None;
         inner.open_duration_ms = self.open_ms;
         inner.probe_in_flight = false;
         inner.consecutive_failures = 0;
         inner.health_failures = 0;
+        if from != BreakerState::Closed {
+            self.log_change(
+                from.as_str(),
+                BreakerState::Closed,
+                reason,
+                inner.breaker_opens,
+            );
+        }
     }
 
-    fn open(&self, inner: &mut Inner, now: Instant) {
+    fn open(&self, inner: &mut Inner, now: Instant, reason: &str) {
+        let from = inner.state;
         inner.state = BreakerState::Open;
         inner.open_duration_ms = self.open_ms;
         inner.open_until = Some(now + Duration::from_millis(self.open_ms));
         inner.breaker_opens += 1;
         inner.consecutive_failures = 0;
         inner.probe_in_flight = false;
+        self.log_change(
+            from.as_str(),
+            BreakerState::Open,
+            reason,
+            inner.breaker_opens,
+        );
     }
 
     /// Open again after a failed half-open probe. The wait doubles up to the cap.
-    fn reopen_with_backoff(&self, inner: &mut Inner, now: Instant) {
+    fn reopen_with_backoff(&self, inner: &mut Inner, now: Instant, reason: &str) {
         let cap = self.open_ms.saturating_mul(MAX_OPEN_MULTIPLIER);
         let next = inner
             .open_duration_ms
             .saturating_mul(2)
             .clamp(self.open_ms, cap);
+        let from = inner.state;
         inner.state = BreakerState::Open;
         inner.open_duration_ms = next;
         inner.open_until = Some(now + Duration::from_millis(next));
         inner.breaker_opens += 1;
         inner.consecutive_failures = 0;
         inner.probe_in_flight = false;
+        self.log_change(
+            from.as_str(),
+            BreakerState::Open,
+            reason,
+            inner.breaker_opens,
+        );
     }
 
     fn push_sample(inner: &mut Inner, latency_ms: u64) {
@@ -218,7 +262,7 @@ impl BackendRuntime {
         Self::push_sample(&mut inner, latency_ms);
         inner.consecutive_failures = 0;
         if was_probe || inner.state == BreakerState::HalfOpen {
-            self.close(&mut inner);
+            self.close(&mut inner, "probe succeeded");
         } else if inner.state == BreakerState::Open {
             inner.probe_in_flight = false;
         }
@@ -228,11 +272,11 @@ impl BackendRuntime {
     pub fn record_request_failure(&self, now: Instant, was_probe: bool) {
         let mut inner = self.lock();
         if was_probe || inner.state == BreakerState::HalfOpen {
-            self.reopen_with_backoff(&mut inner, now);
+            self.reopen_with_backoff(&mut inner, now, "probe failed");
         } else if inner.state == BreakerState::Closed {
             inner.consecutive_failures += 1;
             if inner.consecutive_failures >= self.max_failures {
-                self.open(&mut inner, now);
+                self.open(&mut inner, now, "request failures reached max_failures");
             }
         }
     }
@@ -249,22 +293,24 @@ impl BackendRuntime {
                 BreakerState::Closed => {}
                 BreakerState::Open => {
                     if inner.open_until.is_none_or(|until| now >= until) {
-                        self.close(&mut inner);
+                        self.close(&mut inner, "health check ok after open wait");
                     }
                 }
-                BreakerState::HalfOpen => self.close(&mut inner),
+                BreakerState::HalfOpen => self.close(&mut inner, "health check probe ok"),
             }
         } else {
             inner.health_failures += 1;
             inner.health_failures_total += 1;
             match inner.state {
-                BreakerState::Closed => self.open(&mut inner, now),
+                BreakerState::Closed => self.open(&mut inner, now, "health check failed"),
                 BreakerState::Open => {
                     if inner.open_until.is_none_or(|until| now >= until) {
-                        self.reopen_with_backoff(&mut inner, now);
+                        self.reopen_with_backoff(&mut inner, now, "health check probe failed");
                     }
                 }
-                BreakerState::HalfOpen => self.reopen_with_backoff(&mut inner, now),
+                BreakerState::HalfOpen => {
+                    self.reopen_with_backoff(&mut inner, now, "health check probe failed")
+                }
             }
         }
     }

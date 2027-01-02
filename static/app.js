@@ -7,8 +7,13 @@
   var loginError = document.getElementById("login-error");
   var statusLine = document.getElementById("status");
   var refreshButton = document.getElementById("refresh");
+  var logoutButton = document.getElementById("logout");
 
-  var STORAGE_KEY = "router-admin-auth";
+  function showLogin(message) {
+    loginSection.hidden = false;
+    panel.hidden = true;
+    loginError.textContent = message || "";
+  }
 
   function cell(text, className) {
     var td = document.createElement("td");
@@ -257,19 +262,17 @@
   }
 
   function load() {
-    var auth = sessionStorage.getItem(STORAGE_KEY);
-    if (!auth) {
-      loginSection.hidden = false;
-      panel.hidden = true;
-      return;
-    }
     fetch("/admin/api/status", {
-      headers: { "Authorization": "Basic " + auth }
+      credentials: "same-origin"
     })
       .then(function (res) {
         if (res.status === 401) {
-          sessionStorage.removeItem(STORAGE_KEY);
-          throw new Error("Login failed. Check user and password.");
+          throw new Error("Login required. Enter user and password.");
+        }
+        if (res.status === 503) {
+          return res.text().then(function (text) {
+            throw new Error(text || "Admin is disabled.");
+          });
         }
         if (!res.ok) throw new Error("Status request failed: " + res.status);
         return res.json();
@@ -278,7 +281,7 @@
         loginSection.hidden = true;
         panel.hidden = false;
         loginError.textContent = "";
-        statusLine.textContent = data.gateway + " up " + data.uptime_s + " s";
+        statusLine.textContent = data.gateway + " up " + data.uptime_s + " s, config generation " + data.config_generation;
         var usage = data.usage || {};
         var since = usage.since_start || { requests: 0, tokens_in: 0, tokens_out: 0, cost_usd: 0 };
         document.getElementById("uptime").textContent =
@@ -296,9 +299,7 @@
         renderRoutes(data.routes);
       })
       .catch(function (err) {
-        loginSection.hidden = false;
-        panel.hidden = true;
-        loginError.textContent = err.message;
+        showLogin(err.message);
       });
   }
 
@@ -306,9 +307,36 @@
     event.preventDefault();
     var user = document.getElementById("user").value;
     var password = document.getElementById("password").value;
-    var encoded = btoa(user + ":" + password);
-    sessionStorage.setItem(STORAGE_KEY, encoded);
-    load();
+    fetch("/admin/api/login", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user: user, password: password })
+    })
+      .then(function (res) {
+        if (res.ok) {
+          load();
+          return;
+        }
+        if (res.status === 429) {
+          throw new Error("Too many login tries. Wait one minute and try again.");
+        }
+        if (res.status === 503) {
+          return res.text().then(function (text) {
+            throw new Error(text || "Admin is disabled.");
+          });
+        }
+        throw new Error("Login failed. Check user and password.");
+      })
+      .catch(function (err) {
+        showLogin(err.message);
+      });
+  });
+
+  logoutButton.addEventListener("click", function () {
+    fetch("/admin/api/logout", { method: "POST", credentials: "same-origin" })
+      .then(function () { showLogin(""); })
+      .catch(function (err) { showLogin(err.message); });
   });
 
   refreshButton.addEventListener("click", load);

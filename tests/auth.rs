@@ -73,11 +73,42 @@ fn runtime_auth_finds_only_known_keys() {
     let keys = parse_api_keys("local-dev-key-1:dev,local-dev-key-2:ops").expect("valid list");
     let auth = RuntimeAuth {
         api_keys: keys,
-        admin_password: "admin-secret".to_string(),
+        admin_password: Some("admin-secret".to_string()),
+        backend_keys: Default::default(),
     };
     assert_eq!(
         auth.find_key("local-dev-key-2").map(|k| k.name.as_str()),
         Some("ops")
     );
     assert!(auth.find_key("wrong-key-123").is_none());
+    assert!(auth
+        .admin_disabled_reason("ROUTER_ADMIN_PASSWORD")
+        .is_none());
+}
+
+#[test]
+fn missing_admin_password_disables_admin_with_clear_reason() {
+    let keys = parse_api_keys("local-dev-key-1:dev").expect("valid list");
+    let auth = RuntimeAuth {
+        api_keys: keys,
+        admin_password: None,
+        backend_keys: Default::default(),
+    };
+    let reason = auth
+        .admin_disabled_reason("ROUTER_ADMIN_PASSWORD")
+        .expect("reason");
+    assert!(reason.contains("admin is disabled"), "{reason}");
+    assert!(reason.contains("ROUTER_ADMIN_PASSWORD"), "{reason}");
+    assert!(reason.contains("not set"), "{reason}");
+}
+
+#[test]
+fn backend_key_env_names_are_upper_case_with_underscores() {
+    use model_router_gateway::auth::backend_key_env_name;
+    assert_eq!(backend_key_env_name("mock-a"), "ROUTER_KEY_MOCK_A");
+    assert_eq!(
+        backend_key_env_name("gpt4_primary"),
+        "ROUTER_KEY_GPT4_PRIMARY"
+    );
+    assert_eq!(backend_key_env_name("backend1"), "ROUTER_KEY_BACKEND1");
 }

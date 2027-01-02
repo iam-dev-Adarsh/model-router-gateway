@@ -58,7 +58,8 @@ async fn start_stack_with(chunk_ms: u64, words_per_reply: usize) -> Stack {
             key: API_KEY.to_string(),
             name: "test".to_string(),
         }],
-        admin_password: ADMIN_PASSWORD.to_string(),
+        admin_password: Some(ADMIN_PASSWORD.to_string()),
+        backend_keys: Default::default(),
     };
     let state = AppState::new(config, auth).expect("state");
     let gateway_listener = TcpListener::bind("127.0.0.1:0")
@@ -67,9 +68,12 @@ async fn start_stack_with(chunk_ms: u64, words_per_reply: usize) -> Stack {
     let gateway_addr: SocketAddr = gateway_listener.local_addr().expect("gateway addr");
     let app_state = state.clone();
     tokio::spawn(async move {
-        axum::serve(gateway_listener, build_app(app_state))
-            .await
-            .expect("gateway server");
+        axum::serve(
+            gateway_listener,
+            build_app(app_state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .expect("gateway server");
     });
 
     Stack {
@@ -304,7 +308,7 @@ async fn unknown_model_returns_404_and_is_logged() {
 }
 
 #[tokio::test]
-async fn admin_status_requires_basic_login() {
+async fn admin_status_requires_login_cookie() {
     let stack = start_stack().await;
     let response = stack
         .client
@@ -314,19 +318,34 @@ async fn admin_status_requires_basic_login() {
         .expect("status");
     assert_eq!(response.status().as_u16(), 401);
 
-    let other = stack
+    let wrong = stack
         .client
-        .get(format!("{}/admin/api/status", stack.gateway))
-        .basic_auth("admin", Some("wrong-password"))
+        .post(format!("{}/admin/api/login", stack.gateway))
+        .json(&json!({"user": "admin", "password": "wrong-password"}))
         .send()
         .await
-        .expect("status");
-    assert_eq!(other.status().as_u16(), 401);
+        .expect("login");
+    assert_eq!(wrong.status().as_u16(), 401);
 
+    let login = stack
+        .client
+        .post(format!("{}/admin/api/login", stack.gateway))
+        .json(&json!({"user": "admin", "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .expect("login");
+    assert_eq!(login.status().as_u16(), 200);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .expect("session cookie")
+        .to_string();
     let ok = stack
         .client
         .get(format!("{}/admin/api/status", stack.gateway))
-        .basic_auth("admin", Some(ADMIN_PASSWORD))
+        .header("Cookie", cookie)
         .send()
         .await
         .expect("status");

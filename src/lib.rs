@@ -9,4 +9,5 @@ pub mod queue;
 pub mod resilience;
 pub mod router;
 pub mod server;
+pub mod session;
 pub mod usage;

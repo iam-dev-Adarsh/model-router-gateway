@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json::{json, Map, Value};
 
 /// Number of recent decisions kept in process memory for the admin page.
 pub const DECISION_LOG_CAPACITY: usize = 500;
@@ -61,57 +62,54 @@ pub struct RoutingDecision {
     pub rate_limited: bool,
 }
 
-#[derive(Serialize)]
-struct LogLine<'a> {
-    ts_ms: u128,
-    event: &'static str,
-    request_id: &'a str,
-    key: &'a str,
-    alias: &'a str,
-    backend: Option<&'a str>,
-    reason: &'a str,
-    status: u16,
-    ms: u64,
-    wait_ms: u64,
-    retries: u32,
-    partial: bool,
-    rate_limited: bool,
-    tokens: u32,
-    prompt_tokens: u32,
-    completion_tokens: u32,
-    cost_usd: f64,
-    skipped: &'a [SkippedEntry],
-    attempts: &'a [AttemptRecord],
-    fallbacks_tried: &'a [String],
-}
-
 impl RoutingDecision {
     /// One structured JSON log line for this request.
     pub fn log_line(&self) -> String {
-        let line = LogLine {
-            ts_ms: now_ms(),
-            event: "request",
-            request_id: &self.request_id,
-            key: &self.key,
-            alias: &self.alias,
-            backend: self.backend.as_deref(),
-            reason: &self.reason,
-            status: self.status,
-            ms: self.latency_ms,
-            wait_ms: self.wait_ms,
-            retries: self.retries,
-            partial: self.partial,
-            rate_limited: self.rate_limited,
-            tokens: self.total_tokens,
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            cost_usd: self.cost_usd,
-            skipped: &self.skipped,
-            attempts: &self.attempts,
-            fallbacks_tried: &self.fallbacks_tried,
-        };
-        serde_json::to_string(&line).unwrap_or_else(|_| "{}".to_string())
+        json_line(
+            "request",
+            json!({
+                "request_id": self.request_id,
+                "key": self.key,
+                "route": self.alias,
+                "alias": self.alias,
+                "request_type": self.request_type,
+                "backend": self.backend,
+                "reason": self.reason,
+                "status": self.status,
+                "latency_ms": self.latency_ms,
+                "wait_ms": self.wait_ms,
+                "retries": self.retries,
+                "partial": self.partial,
+                "rate_limited": self.rate_limited,
+                "tokens": self.total_tokens,
+                "prompt_tokens": self.prompt_tokens,
+                "completion_tokens": self.completion_tokens,
+                "cost_usd": self.cost_usd,
+                "skipped": self.skipped,
+                "attempts": self.attempts,
+                "fallbacks_tried": self.fallbacks_tried,
+            }),
+        )
     }
+}
+
+/// Build one JSON log line with `ts_ms` and `event` plus the given fields.
+fn json_line(event: &str, fields: Value) -> String {
+    let mut map = Map::new();
+    map.insert("ts_ms".to_string(), Value::from(now_epoch_ms()));
+    map.insert("event".to_string(), Value::from(event));
+    if let Value::Object(extra) = fields {
+        for (key, value) in extra {
+            map.insert(key, value);
+        }
+    }
+    Value::Object(map).to_string()
+}
+
+/// Write one structured JSON log line to stdout.
+/// Used for config reloads, breaker state changes and request lines.
+pub fn log_event(event: &str, fields: Value) {
+    println!("{}", json_line(event, fields));
 }
 
 pub fn now_ms() -> u128 {

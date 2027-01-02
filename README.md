@@ -8,16 +8,30 @@ One HTTP gateway in front of several model backends. It accepts chat-completions
 - `bash` and `curl` for the scripts
 - Docker with the Compose plugin for the container option (optional)
 
+## Environment variables
+
+No secret is stored in a committed file. Set these before you start the gateway or compose:
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `ROUTER_API_KEYS` | Yes | Client API keys as `KEY:NAME` pairs, for example `local-dev-key-1:dev,local-dev-key-2:batch`. Each key is at least 8 characters. |
+| `ROUTER_ADMIN_PASSWORD` | No | Admin page password, at least 8 characters. If it is missing or short, the API still works but `/admin` and `/admin/api/*` answer 503 and say why. |
+| `ROUTER_KEY_<BACKEND_NAME>` | No | Backend API key, upper case with `-` changed to `_` (for example `ROUTER_KEY_MOCK_A`). Sent to that backend as `Authorization: Bearer <value>`. |
+
+The variable names for client keys and the admin password come from `config/router.toml` (`auth.api_keys_env`, `server.admin_password_env`). Backend key names (`ROUTER_KEY_<BACKEND_NAME>`) are read for every backend in `[[backends]]`.
+
 ## Install and run with Docker (one command)
 
 ```bash
+cp .env.example .env
+# edit .env and set real values for ROUTER_API_KEYS and ROUTER_ADMIN_PASSWORD
 docker compose up --build
 ```
 
-This builds one image with the `gateway` and `mock-backend` binaries and starts four services: `gateway` on port 8080 and `mock-a`, `mock-b`, `mock-c` on ports 9001, 9002, 9003 inside the compose network. The gateway uses `config/router.docker.toml`. All services have healthchecks. The gateway starts after the three mocks are healthy.
+Compose reads `ROUTER_API_KEYS`, `ROUTER_ADMIN_PASSWORD` and `ROUTER_KEY_*` from your shell or from `.env` in the repo root. `.env` is gitignored. This builds one image with the `gateway` and `mock-backend` binaries and starts four services: `gateway` on port 8080 and `mock-a`, `mock-b`, `mock-c` on ports 9001, 9002, 9003 inside the compose network. The gateway uses `config/router.docker.toml`. All services have healthchecks. The gateway starts after the three mocks are healthy.
 
 - Gateway: `http://127.0.0.1:8080`
-- Admin page: `http://127.0.0.1:8080/admin` (user `admin`, password `change-me-admin`)
+- Admin page: `http://127.0.0.1:8080/admin` (user `admin`, password from `ROUTER_ADMIN_PASSWORD`)
 - Metrics: `http://127.0.0.1:8080/metrics`
 
 Stop it with `docker compose down`.
@@ -35,6 +49,8 @@ Secrets come from the environment, never from the config file:
 ```bash
 export ROUTER_API_KEYS="local-dev-key-1:dev,local-dev-key-2:batch"
 export ROUTER_ADMIN_PASSWORD="change-me-admin"
+# optional backend keys
+# export ROUTER_KEY_MOCK_A="backend-a-secret"
 ```
 
 Start the three mock backends (ports from `config/router.toml`: 9001, 9002, 9003). Use one terminal each, or add `&` to each line:
@@ -64,7 +80,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"chat-default","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Open `http://127.0.0.1:8080/admin` and log in with user `admin` and the value of `ROUTER_ADMIN_PASSWORD`. The page shows queue depth bars, per backend state, latency, requests per minute, error rate and traffic split bars, cost and tokens per key, per backend and per UTC day, key limits with reset times, the last 20 requests with a one line routing reason, and the routes.
+Open `http://127.0.0.1:8080/admin` and log in with user `admin` and the value of `ROUTER_ADMIN_PASSWORD`. Login sets a signed HttpOnly `router_admin` cookie that lasts 8 hours; Log out clears it. After 5 login tries in a minute from one IP the next try gets 429 with `Retry-After`. The page shows queue depth bars, per backend state, latency, requests per minute, error rate and traffic split bars, cost and tokens per key, per backend and per UTC day, key limits with reset times, the last 20 requests with a one line routing reason, and the routes.
 
 ## Per-key limits and cost
 
@@ -118,6 +134,24 @@ scrape_configs:
       - targets: ["127.0.0.1:8080"]
 ```
 
+## Reload the config without a restart
+
+Edit `config/router.toml` and send SIGHUP to the gateway process:
+
+```bash
+kill -HUP "$(pgrep -x gateway)"
+```
+
+The gateway validates the new file first. A valid file applies to the next request (routes, backends, backend keys, rate limit keys); requests already in flight keep the config they started with. A broken file is rejected with one `config_reload` log line that gives the reason, and the old config keeps serving.
+
+## Run the load run
+
+```bash
+scripts/load_run.sh
+```
+
+This starts three mocks and the gateway, sets mock-a to `error_rate 1.0`, sends 300 chat requests at concurrency 16, prints the numbers and writes `docs/load-run.md`. Stop any stack on ports 9001 to 9003 and 8080 first.
+
 ## Run the chaos scripts
 
 Each script starts its own three mock backends and gateway from the sample config on ports 9001, 9002, 9003 and 8080, runs its scenario, cleans up and prints a `PASS:` or `FAIL:` line at the end. Stop any local stack on those ports first. Use `KEEP=1` to keep the processes and read the temp logs.
@@ -157,7 +191,7 @@ Mock flags: `--name`, `--port`, `--latency-ms`, `--error-rate 0..1`, `--hang`, `
 - `config/router.toml` is the sample config for local runs: three mock backends, alias `chat-default`, three routes and per-key rate limits.
 - `config/router.docker.toml` is the same for Docker Compose: host `0.0.0.0` and mock URLs by service name.
 - `docs/design.md` has the routing decision record, config schema, breaker state machine, retry safety rule, queue policy, limit rules, cost model and metrics list.
-- The gateway writes one JSON log line per chat request to stdout with `ts_ms`, `request_id`, `key`, `alias`, `backend`, `reason`, `status`, `ms`, `wait_ms`, `retries`, `partial`, `rate_limited`, `tokens`, `cost_usd`, `attempts` and `skipped`.
+- The gateway writes one JSON log line per chat request to stdout with `ts_ms`, `request_id`, `key`, `route`, `backend`, `reason`, `status`, `latency_ms`, `wait_ms`, `retries`, `partial`, `rate_limited`, `tokens`, `cost_usd`, `attempts`, `skipped` and `fallbacks_tried`. It also writes one line per config reload and per breaker change. The request id comes from the `X-Request-Id` request header when present, else the gateway makes one, and it is echoed in the `X-Request-Id` response header.
 
 ## Tests
 

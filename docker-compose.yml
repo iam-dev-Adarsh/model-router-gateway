@@ -1,5 +1,8 @@
 # Start the gateway plus three mock backends with one command:
+#   cp .env.example .env   (then set real values in .env)
 #   docker compose up --build
+# Compose reads ROUTER_API_KEYS, ROUTER_ADMIN_PASSWORD and ROUTER_KEY_<NAME>
+# from the shell or from .env, which is gitignored.
 # Gateway: http://127.0.0.1:8080  (admin page at /admin, metrics at /metrics)
 
 services:
@@ -54,8 +57,11 @@ services:
       mock-c:
         condition: service_healthy
     environment:
-      ROUTER_API_KEYS: "local-dev-key-1:dev,local-dev-key-2:batch"
-      ROUTER_ADMIN_PASSWORD: "change-me-admin"
+      ROUTER_API_KEYS: ${ROUTER_API_KEYS:?copy .env.example to .env and set ROUTER_API_KEYS}
+      ROUTER_ADMIN_PASSWORD: ${ROUTER_ADMIN_PASSWORD:?copy .env.example to .env and set ROUTER_ADMIN_PASSWORD}
+      ROUTER_KEY_MOCK_A: ${ROUTER_KEY_MOCK_A:-}
+      ROUTER_KEY_MOCK_B: ${ROUTER_KEY_MOCK_B:-}
+      ROUTER_KEY_MOCK_C: ${ROUTER_KEY_MOCK_C:-}
     ports:
       - "8080:8080"
     healthcheck:

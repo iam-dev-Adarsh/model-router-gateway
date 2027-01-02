@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine;
 use model_router_gateway::auth::{ApiKey, RuntimeAuth};
 use model_router_gateway::config::Config;
 use model_router_gateway::decision::RoutingDecision;
@@ -72,7 +71,8 @@ impl TestStack {
                     name: "batch".to_string(),
                 },
             ],
-            admin_password: ADMIN_PASSWORD.to_string(),
+            admin_password: Some(ADMIN_PASSWORD.to_string()),
+            backend_keys: Default::default(),
         };
         let state = AppState::new(config, auth).expect("state");
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -81,9 +81,12 @@ impl TestStack {
         let gateway_addr = listener.local_addr().expect("gateway addr");
         let app_state = state.clone();
         tokio::spawn(async move {
-            axum::serve(listener, build_app(app_state))
-                .await
-                .expect("gateway server");
+            axum::serve(
+                listener,
+                build_app(app_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("gateway server");
         });
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
@@ -98,6 +101,7 @@ impl TestStack {
         stack
             .wait_until("initial health checks", |s| {
                 s.state
+                    .runtime()
                     .router
                     .registry()
                     .snapshots(std::time::Instant::now())
@@ -148,12 +152,25 @@ impl TestStack {
     }
 
     async fn admin_status(&self) -> Value {
-        let credentials =
-            base64::engine::general_purpose::STANDARD.encode(format!("admin:{ADMIN_PASSWORD}"));
+        let response = self
+            .client
+            .post(format!("{}/admin/api/login", self.gateway))
+            .json(&json!({"user": "admin", "password": ADMIN_PASSWORD}))
+            .send()
+            .await
+            .expect("admin login");
+        assert_eq!(response.status().as_u16(), 200);
+        let cookie = response
+            .headers()
+            .get("set-cookie")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .expect("session cookie")
+            .to_string();
         let response = self
             .client
             .get(format!("{}/admin/api/status", self.gateway))
-            .header("Authorization", format!("Basic {credentials}"))
+            .header("Cookie", cookie)
             .send()
             .await
             .expect("admin status");
@@ -716,6 +733,7 @@ async fn metrics_breaker_gauge_follows_open_and_closed_breaks() {
     stack
         .wait_until("mock-a half-open", |s| {
             s.state
+                .runtime()
                 .router
                 .registry()
                 .get("mock-a")

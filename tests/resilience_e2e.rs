@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use base64::Engine;
 use futures_util::StreamExt;
 use model_router_gateway::auth::{ApiKey, RuntimeAuth};
 use model_router_gateway::config::Config;
@@ -78,7 +77,8 @@ impl TestStack {
                     name: "batch".to_string(),
                 },
             ],
-            admin_password: ADMIN_PASSWORD.to_string(),
+            admin_password: Some(ADMIN_PASSWORD.to_string()),
+            backend_keys: Default::default(),
         };
         let state = AppState::new(config, auth).expect("state");
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -87,9 +87,12 @@ impl TestStack {
         let gateway_addr = listener.local_addr().expect("gateway addr");
         let app_state = state.clone();
         tokio::spawn(async move {
-            axum::serve(listener, build_app(app_state))
-                .await
-                .expect("gateway server");
+            axum::serve(
+                listener,
+                build_app(app_state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .expect("gateway server");
         });
         let client = Client::builder()
             .timeout(Duration::from_secs(10))
@@ -128,6 +131,7 @@ impl TestStack {
 
     fn snapshot(&self, name: &str) -> BackendSnapshot {
         self.state
+            .runtime()
             .router
             .registry()
             .get(name)
@@ -175,6 +179,7 @@ impl TestStack {
     async fn wait_initial_health(&self) {
         self.wait_until("initial health checks", |s| {
             s.state
+                .runtime()
                 .router
                 .registry()
                 .snapshots(Instant::now())
@@ -700,12 +705,25 @@ async fn admin_status_reports_backend_health_and_breaker_fields() {
     let response = stack.chat(DEV_KEY, false, "hi").await;
     assert_eq!(response.status().as_u16(), 200);
 
-    let credentials =
-        base64::engine::general_purpose::STANDARD.encode(format!("admin:{ADMIN_PASSWORD}"));
+    let login = stack
+        .client
+        .post(format!("{}/admin/api/login", stack.gateway))
+        .json(&json!({"user": "admin", "password": ADMIN_PASSWORD}))
+        .send()
+        .await
+        .expect("admin login");
+    assert_eq!(login.status().as_u16(), 200);
+    let cookie = login
+        .headers()
+        .get("set-cookie")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .expect("session cookie")
+        .to_string();
     let response = stack
         .client
         .get(format!("{}/admin/api/status", stack.gateway))
-        .header("Authorization", format!("Basic {credentials}"))
+        .header("Cookie", cookie)
         .send()
         .await
         .expect("admin status");

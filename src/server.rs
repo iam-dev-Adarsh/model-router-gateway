@@ -1,44 +1,59 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
-use axum::extract::State;
-use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE,
-};
+use axum::extract::{ConnectInfo, State};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router as AxumRouter};
-use base64::Engine;
 use bytes::Bytes;
 use futures_util::stream::{self, Stream, StreamExt};
 use serde_json::{json, Value};
 
-use crate::auth::RuntimeAuth;
+use crate::auth::{self, RuntimeAuth};
 use crate::config::{BackendConfig, Config, RequestType};
 use crate::decision::{
-    now_epoch_ms, now_ms, AttemptRecord, Candidate, DecisionLog, RoutingDecision, SkippedEntry,
+    log_event, now_epoch_ms, now_ms, AttemptRecord, Candidate, DecisionLog, RoutingDecision,
+    SkippedEntry,
 };
 use crate::limits::{KeyLimits, LimitRejection, Limiter};
 use crate::metrics::Metrics;
 use crate::queue::{Permit, QueueError, Scheduler};
 use crate::resilience::{self, Admission};
 use crate::router::{self, RouteError, RouteOutcome, Router};
+use crate::session::{
+    clear_cookie, constant_time_eq, cookie_value, session_cookie, LoginLimiter, SessionSigner,
+    ADMIN_COOKIE_NAME,
+};
 use crate::usage::UsageTracker;
 
 const ADMIN_HTML: &str = include_str!("../static/index.html");
 const ADMIN_CSS: &str = include_str!("../static/style.css");
 const ADMIN_JS: &str = include_str!("../static/app.js");
 
+/// One generation of the config and everything built from it.
+/// A request keeps the snapshot it started with, so a reload never changes
+/// a request that is already in flight.
+pub struct RuntimeConfig {
+    pub generation: u64,
+    pub config: Config,
+    pub router: Router,
+    pub backends: HashMap<String, BackendConfig>,
+    pub backend_keys: HashMap<String, String>,
+}
+
 /// Shared gateway state. Everything lives in this process.
 pub struct AppState {
-    pub config: Arc<Config>,
-    pub router: Router,
+    current: RwLock<Arc<RuntimeConfig>>,
+    config_path: Option<PathBuf>,
+    active_generation: Arc<AtomicU64>,
     pub decisions: DecisionLog,
     pub client: reqwest::Client,
     pub auth: RuntimeAuth,
@@ -46,36 +61,55 @@ pub struct AppState {
     pub limiter: Limiter,
     pub usage: UsageTracker,
     pub metrics: Metrics,
-    backends: HashMap<String, BackendConfig>,
+    pub login_limiter: LoginLimiter,
+    pub session: SessionSigner,
     request_counter: AtomicU64,
     started: Instant,
 }
 
 impl AppState {
     pub fn new(config: Config, auth: RuntimeAuth) -> Result<Arc<AppState>, String> {
+        AppState::build(config, auth, None)
+    }
+
+    /// Like `new`, and remembers the config file path so SIGHUP can reload it.
+    pub fn new_with_config_path(
+        config: Config,
+        auth: RuntimeAuth,
+        path: PathBuf,
+    ) -> Result<Arc<AppState>, String> {
+        AppState::build(config, auth, Some(path))
+    }
+
+    fn build(
+        config: Config,
+        auth: RuntimeAuth,
+        config_path: Option<PathBuf>,
+    ) -> Result<Arc<AppState>, String> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_millis(config.timeouts.connect_timeout_ms))
             .build()
             .map_err(|e| format!("timeouts: cannot build the HTTP client: {e}"))?;
-        let router = Router::new(&config);
         let queue = Scheduler::new(config.limits.max_concurrent, config.limits.queue_size);
-        let backends: HashMap<String, BackendConfig> = config
-            .backends
-            .iter()
-            .map(|b| (b.name.clone(), b.clone()))
-            .collect();
-        let registry = router.registry().clone();
-        for backend in &config.backends {
-            let backend = backend.clone();
-            let client = client.clone();
-            let registry = registry.clone();
-            tokio::spawn(async move {
-                crate::health::run(backend, client, registry).await;
-            });
-        }
+        let active_generation = Arc::new(AtomicU64::new(1));
+        let runtime = Arc::new(Self::make_runtime(
+            config,
+            1,
+            &client,
+            &auth,
+            &active_generation,
+        ));
+        Self::spawn_health(&runtime, &client, &active_generation);
+        let session_secret = format!(
+            "router-admin-session:{}:{}:{}",
+            auth.admin_password.clone().unwrap_or_default(),
+            now_ms(),
+            std::process::id()
+        );
         Ok(Arc::new(AppState {
-            config: Arc::new(config),
-            router,
+            current: RwLock::new(runtime),
+            config_path,
+            active_generation,
             decisions: DecisionLog::new(),
             client,
             auth,
@@ -83,10 +117,121 @@ impl AppState {
             limiter: Limiter::new(),
             usage: UsageTracker::new(),
             metrics: Metrics::new(),
-            backends,
+            login_limiter: LoginLimiter::new(),
+            session: SessionSigner::new(&[&session_secret]),
             request_counter: AtomicU64::new(0),
             started: Instant::now(),
         }))
+    }
+
+    /// The config snapshot for one request or admin call.
+    pub fn runtime(&self) -> Arc<RuntimeConfig> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn make_runtime(
+        config: Config,
+        generation: u64,
+        _client: &reqwest::Client,
+        auth: &RuntimeAuth,
+        _active_generation: &Arc<AtomicU64>,
+    ) -> RuntimeConfig {
+        let router = Router::new(&config);
+        let backends = config
+            .backends
+            .iter()
+            .map(|b| (b.name.clone(), b.clone()))
+            .collect();
+        let mut backend_keys = auth::resolve_backend_keys(&config);
+        for (name, value) in &auth.backend_keys {
+            backend_keys.insert(name.clone(), value.clone());
+        }
+        RuntimeConfig {
+            generation,
+            config,
+            router,
+            backends,
+            backend_keys,
+        }
+    }
+
+    /// Start one health task per backend for this generation.
+    fn spawn_health(
+        runtime: &RuntimeConfig,
+        client: &reqwest::Client,
+        active_generation: &Arc<AtomicU64>,
+    ) {
+        let registry = runtime.router.registry().clone();
+        for backend in &runtime.config.backends {
+            let backend = backend.clone();
+            let client = client.clone();
+            let registry = registry.clone();
+            let active_generation = active_generation.clone();
+            let generation = runtime.generation;
+            tokio::spawn(async move {
+                crate::health::run(backend, client, registry, generation, active_generation).await;
+            });
+        }
+    }
+
+    /// Re-read the config file that the gateway started with. Same as the SIGHUP action.
+    pub fn reload(&self) -> Result<u64, String> {
+        let Some(path) = &self.config_path else {
+            return Err("config reload is not enabled: no config path".to_string());
+        };
+        self.reload_from(path)
+    }
+
+    /// Read, validate and apply a config file. A bad file is rejected and the
+    /// running config stays in place. One JSON log line is written either way.
+    pub fn reload_from(&self, path: &Path) -> Result<u64, String> {
+        let current_generation = self.runtime().generation;
+        match Config::load(path) {
+            Ok(config) => {
+                let generation = current_generation + 1;
+                let runtime = Arc::new(Self::make_runtime(
+                    config,
+                    generation,
+                    &self.client,
+                    &self.auth,
+                    &self.active_generation,
+                ));
+                self.active_generation.store(generation, Ordering::SeqCst);
+                *self
+                    .current
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime.clone();
+                Self::spawn_health(&runtime, &self.client, &self.active_generation);
+                log_event(
+                    "config_reload",
+                    json!({
+                        "result": "applied",
+                        "generation": generation,
+                        "path": path.display().to_string(),
+                        "backends": runtime.config.backends.len(),
+                        "aliases": runtime.config.aliases.len(),
+                        "routes": runtime.config.routes.len()
+                    }),
+                );
+                Ok(generation)
+            }
+            Err(err) => {
+                let reason = err.to_string();
+                log_event(
+                    "config_reload",
+                    json!({
+                        "result": "rejected",
+                        "generation": current_generation,
+                        "path": path.display().to_string(),
+                        "reason": reason
+                    }),
+                );
+                Err(reason)
+            }
+        }
     }
 
     fn next_request_id(&self) -> String {
@@ -105,6 +250,8 @@ pub fn build_app(state: Arc<AppState>) -> AxumRouter {
         .route("/admin/", get(admin_index))
         .route("/admin/style.css", get(admin_css))
         .route("/admin/app.js", get(admin_js))
+        .route("/admin/api/login", post(admin_login))
+        .route("/admin/api/logout", post(admin_logout))
         .route("/admin/api/status", get(admin_status))
         .with_state(state)
 }
@@ -112,7 +259,11 @@ pub fn build_app(state: Arc<AppState>) -> AxumRouter {
 /// Bind and serve the gateway.
 pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> std::io::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, build_app(state)).await
+    axum::serve(
+        listener,
+        build_app(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 fn api_error(status: StatusCode, message: &str, code: &str) -> Response {
@@ -161,36 +312,39 @@ fn check_api_key(state: &AppState, headers: &HeaderMap) -> Result<String, (Statu
     }
 }
 
-fn check_admin(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
-    let raw = headers
-        .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let ok = raw
-        .strip_prefix("Basic ")
-        .and_then(|b64| {
-            base64::engine::general_purpose::STANDARD
-                .decode(b64.trim())
-                .ok()
-        })
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .is_some_and(|pair| {
-            let (user, password) = pair.split_once(':').unwrap_or(("", ""));
-            user == state.config.server.admin_user && password == state.auth.admin_password
-        });
+fn plain_response(status: StatusCode, message: &str) -> Response {
+    let mut response = (status, message.to_string()).into_response();
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+}
+
+/// Why the admin area is off, if the admin password environment variable is missing.
+fn admin_guard(state: &AppState, runtime: &RuntimeConfig) -> Result<(), Response> {
+    match state
+        .auth
+        .admin_disabled_reason(&runtime.config.server.admin_password_env)
+    {
+        Some(reason) => Err(plain_response(StatusCode::SERVICE_UNAVAILABLE, &reason)),
+        None => Ok(()),
+    }
+}
+
+/// Admin API calls need a valid signed session cookie.
+fn check_admin_session(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let now_s = now_epoch_ms() / 1000;
+    let ok = cookie_value(headers, ADMIN_COOKIE_NAME)
+        .is_some_and(|value| state.session.verify_at(value, now_s));
     if ok {
         Ok(())
     } else {
-        let mut response = api_error(
+        Err(api_error(
             StatusCode::UNAUTHORIZED,
             "admin login required",
             "unauthorized",
-        );
-        let _ = response.headers_mut().insert(
-            WWW_AUTHENTICATE,
-            HeaderValue::from_static("Basic realm=\"admin\""),
-        );
-        Err(response)
+        ))
     }
 }
 
@@ -199,7 +353,8 @@ async fn healthz() -> Json<Value> {
 }
 
 async fn metrics_endpoint(State(state): State<Arc<AppState>>) -> Response {
-    let backends = state.router.registry().snapshots(Instant::now());
+    let runtime = state.runtime();
+    let backends = runtime.router.registry().snapshots(Instant::now());
     let queue = state.queue.snapshot();
     let body = state.metrics.render(&backends, &queue);
     (
@@ -213,7 +368,8 @@ async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     if let Err((status, message)) = check_api_key(&state, &headers) {
         return api_error(status, &message, error_code_for(status));
     }
-    let data: Vec<Value> = state
+    let runtime = state.runtime();
+    let data: Vec<Value> = runtime
         .config
         .aliases
         .iter()
@@ -229,8 +385,12 @@ async fn list_models(State(state): State<Arc<AppState>>, headers: HeaderMap) -> 
     Json(json!({"object": "list", "data": data})).into_response()
 }
 
-async fn admin_index() -> Html<&'static str> {
-    Html(ADMIN_HTML)
+async fn admin_index(State(state): State<Arc<AppState>>) -> Response {
+    let runtime = state.runtime();
+    if let Err(response) = admin_guard(&state, &runtime) {
+        return response;
+    }
+    Html(ADMIN_HTML).into_response()
 }
 
 async fn admin_css() -> Response {
@@ -243,6 +403,67 @@ async fn admin_js() -> Response {
         ADMIN_JS,
     )
         .into_response()
+}
+
+/// Check credentials and start a signed admin session.
+/// At most 5 tries per IP in one minute; the next try gets 429 with Retry-After.
+async fn admin_login(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Json(body): Json<Value>,
+) -> Response {
+    let runtime = state.runtime();
+    if let Err(response) = admin_guard(&state, &runtime) {
+        return response;
+    }
+    let now_ms = now_epoch_ms();
+    let ip = peer.ip().to_string();
+    if let Err(retry_after_s) = state.login_limiter.try_acquire(&ip, now_ms) {
+        let payload = json!({
+            "error": {
+                "message": format!("too many login tries from {ip}; retry after {retry_after_s} s"),
+                "type": "rate_limit_error",
+                "code": "too_many_attempts",
+                "retry_after": retry_after_s
+            }
+        });
+        let mut response = (StatusCode::TOO_MANY_REQUESTS, Json(payload)).into_response();
+        let _ = response.headers_mut().insert(
+            RETRY_AFTER,
+            HeaderValue::from_str(&retry_after_s.to_string())
+                .unwrap_or_else(|_| HeaderValue::from_static("1")),
+        );
+        return response;
+    }
+    let user = body["user"].as_str().unwrap_or("");
+    let password = body["password"].as_str().unwrap_or("");
+    let expected_user = runtime.config.server.admin_user.as_str();
+    let expected_password = state.auth.admin_password.as_deref().unwrap_or("");
+    let ok = constant_time_eq(user.as_bytes(), expected_user.as_bytes())
+        && constant_time_eq(password.as_bytes(), expected_password.as_bytes());
+    if !ok {
+        return api_error(
+            StatusCode::UNAUTHORIZED,
+            "wrong user or password",
+            "invalid_credentials",
+        );
+    }
+    let value = state.session.sign_at(now_ms / 1000);
+    let cookie = session_cookie(&value, state.session.ttl_s());
+    let mut response =
+        Json(json!({"ok": true, "expires_in_s": state.session.ttl_s()})).into_response();
+    if let Ok(header) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(SET_COOKIE, header);
+    }
+    response
+}
+
+async fn admin_logout() -> Response {
+    let mut response = Json(json!({"ok": true})).into_response();
+    if let Ok(header) = HeaderValue::from_str(&clear_cookie()) {
+        response.headers_mut().insert(SET_COOKIE, header);
+    }
+    response
 }
 
 /// Last minute traffic per backend: requests, errors, error rate, traffic share and average latency.
@@ -301,10 +522,14 @@ fn backend_window_stats(decisions: &[RoutingDecision], names: &[String], now_ms:
 }
 
 async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if let Err(response) = check_admin(&state, &headers) {
+    let runtime = state.runtime();
+    if let Err(response) = admin_guard(&state, &runtime) {
         return response;
     }
-    let config = &state.config;
+    if let Err(response) = check_admin_session(&state, &headers) {
+        return response;
+    }
+    let config = &runtime.config;
     let aliases: Vec<Value> = config
         .aliases
         .iter()
@@ -325,7 +550,7 @@ async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         .collect();
     let now = Instant::now();
     let now_ms = now_epoch_ms();
-    let backends = state.router.registry().snapshots(now);
+    let backends = runtime.router.registry().snapshots(now);
     let backend_names: Vec<String> = config.backends.iter().map(|b| b.name.clone()).collect();
     let decisions = state.decisions.recent();
     let stats = backend_window_stats(&decisions, &backend_names, now_ms);
@@ -333,6 +558,7 @@ async fn admin_status(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     let usage = state.usage.snapshot();
     Json(json!({
         "gateway": "model-router-gateway",
+        "config_generation": runtime.generation,
         "uptime_s": state.started.elapsed().as_secs(),
         "aliases": aliases,
         "routes": routes,
@@ -589,6 +815,21 @@ fn rate_limit_reject(
     response
 }
 
+/// Use the client X-Request-Id when it is short and safe, else make a new id.
+fn request_id_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-request-id")?.to_str().ok()?.trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
 fn with_request_id(mut response: Response, request_id: &str) -> Response {
     if let Ok(value) = HeaderValue::from_str(request_id) {
         response.headers_mut().insert("x-request-id", value);
@@ -601,52 +842,59 @@ async fn chat_completions(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let request_id = state.next_request_id();
+    let request_id = request_id_from_headers(&headers).unwrap_or_else(|| state.next_request_id());
     let started = Instant::now();
+    let runtime = state.runtime();
 
     let key_name = match check_api_key(&state, &headers) {
         Ok(name) => name,
         Err((status, message)) => {
-            return reject(
-                &state,
+            return with_request_id(
+                reject(
+                    &state,
+                    &request_id,
+                    started,
+                    &body,
+                    "unknown",
+                    status,
+                    message,
+                    error_code_for(status),
+                    None,
+                    0,
+                    false,
+                    None,
+                ),
                 &request_id,
-                started,
-                &body,
-                "unknown",
-                status,
-                message,
-                error_code_for(status),
-                None,
-                0,
-                false,
-                None,
             );
         }
     };
-    let priority = state
+    let priority = runtime
         .config
         .auth
         .key_priorities
         .get(&key_name)
         .copied()
-        .unwrap_or(state.config.limits.default_priority);
+        .unwrap_or(runtime.config.limits.default_priority);
 
     let payload: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(err) => {
-            return reject(
-                &state,
+            return with_request_id(
+                reject(
+                    &state,
+                    &request_id,
+                    started,
+                    &body,
+                    &key_name,
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid JSON body: {err}"),
+                    "invalid_request",
+                    None,
+                    0,
+                    false,
+                    None,
+                ),
                 &request_id,
-                started,
-                &body,
-                &key_name,
-                StatusCode::BAD_REQUEST,
-                format!("invalid JSON body: {err}"),
-                "invalid_request",
-                None,
-                0,
-                false,
-                None,
             );
         }
     };
@@ -656,19 +904,22 @@ async fn chat_completions(
         .filter(|m| !m.is_empty())
         .map(str::to_string)
     else {
-        return reject(
-            &state,
+        return with_request_id(
+            reject(
+                &state,
+                &request_id,
+                started,
+                &body,
+                &key_name,
+                StatusCode::BAD_REQUEST,
+                "missing required string field `model`".to_string(),
+                "invalid_request",
+                None,
+                0,
+                false,
+                None,
+            ),
             &request_id,
-            started,
-            &body,
-            &key_name,
-            StatusCode::BAD_REQUEST,
-            "missing required string field `model`".to_string(),
-            "invalid_request",
-            None,
-            0,
-            false,
-            None,
         );
     };
 
@@ -676,24 +927,28 @@ async fn chat_completions(
         .get("stream")
         .and_then(|s| s.as_bool())
         .unwrap_or(false);
-    let request_type = router::classify_request(&payload, state.config.routing.long_context_tokens);
+    let request_type =
+        router::classify_request(&payload, runtime.config.routing.long_context_tokens);
     let prompt_tokens = router::estimate_prompt_tokens(&payload);
 
     // Per key limits are checked before any backend is picked.
-    let limits = KeyLimits::for_key(&state.config.rate_limits, &key_name);
+    let limits = KeyLimits::for_key(&runtime.config.rate_limits, &key_name);
     if let Err(rejection) = state.limiter.check(&key_name, &limits, now_epoch_ms()) {
-        return rate_limit_reject(
-            &state,
+        return with_request_id(
+            rate_limit_reject(
+                &state,
+                &request_id,
+                started,
+                &alias,
+                &key_name,
+                request_type,
+                &rejection,
+            ),
             &request_id,
-            started,
-            &alias,
-            &key_name,
-            request_type,
-            &rejection,
         );
     }
 
-    let outcome = match state.router.choose(&alias, request_type) {
+    let outcome = match runtime.router.choose(&alias, request_type) {
         Ok(outcome) => outcome,
         Err(err) => {
             let status = err.status();
@@ -703,19 +958,22 @@ async fn chat_completions(
             };
             let skipped = err.skipped().to_vec();
             let extra = Some((request_type.as_str(), Vec::new(), skipped));
-            return reject(
-                &state,
+            return with_request_id(
+                reject(
+                    &state,
+                    &request_id,
+                    started,
+                    &body,
+                    &key_name,
+                    status,
+                    err.message().to_string(),
+                    code,
+                    None,
+                    0,
+                    false,
+                    extra,
+                ),
                 &request_id,
-                started,
-                &body,
-                &key_name,
-                status,
-                err.message().to_string(),
-                code,
-                None,
-                0,
-                false,
-                extra,
             );
         }
     };
@@ -725,13 +983,13 @@ async fn chat_completions(
         .queue
         .acquire(
             priority,
-            Duration::from_millis(state.config.limits.queue_timeout_ms),
+            Duration::from_millis(runtime.config.limits.queue_timeout_ms),
         )
         .await
     {
         Ok(permit) => permit,
         Err(err) => {
-            let retry_after = 1 + state.config.limits.queue_timeout_ms / 1000;
+            let retry_after = 1 + runtime.config.limits.queue_timeout_ms / 1000;
             let (message, code, wait_ms) = match err {
                 QueueError::Full { waiting, size } => (
                     format!(
@@ -748,19 +1006,22 @@ async fn chat_completions(
                     waited_ms,
                 ),
             };
-            return reject(
-                &state,
+            return with_request_id(
+                reject(
+                    &state,
+                    &request_id,
+                    started,
+                    &body,
+                    &key_name,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    message,
+                    code,
+                    Some(retry_after),
+                    wait_ms,
+                    false,
+                    Some((request_type.as_str(), Vec::new(), Vec::new())),
+                ),
                 &request_id,
-                started,
-                &body,
-                &key_name,
-                StatusCode::SERVICE_UNAVAILABLE,
-                message,
-                code,
-                Some(retry_after),
-                wait_ms,
-                false,
-                Some((request_type.as_str(), Vec::new(), Vec::new())),
             );
         }
     };
@@ -785,6 +1046,7 @@ async fn chat_completions(
 
     execute_with_fallback(
         state,
+        runtime,
         ctx,
         permit,
         outcome,
@@ -800,6 +1062,7 @@ async fn chat_completions(
 #[allow(clippy::too_many_arguments)]
 async fn execute_with_fallback(
     state: Arc<AppState>,
+    runtime: Arc<RuntimeConfig>,
     mut ctx: DecisionContext,
     permit: Permit,
     outcome: RouteOutcome,
@@ -807,9 +1070,9 @@ async fn execute_with_fallback(
     stream_requested: bool,
     request_id: &str,
 ) -> Response {
-    let max_attempts = state.config.retry.max_attempts.max(1);
-    let base_backoff = state.config.retry.base_backoff_ms;
-    let max_backoff = state.config.retry.max_backoff_ms;
+    let max_attempts = runtime.config.retry.max_attempts.max(1);
+    let base_backoff = runtime.config.retry.base_backoff_ms;
+    let max_backoff = runtime.config.retry.max_backoff_ms;
     let mut plan_iter = outcome.plan.iter().peekable();
     let mut attempts: Vec<AttemptRecord> = Vec::new();
     let mut http_attempts: u32 = 0;
@@ -820,14 +1083,14 @@ async fn execute_with_fallback(
         if http_attempts >= max_attempts {
             break;
         }
-        let Some(backend) = state.backends.get(candidate).cloned() else {
+        let Some(backend) = runtime.backends.get(candidate).cloned() else {
             ctx.skipped.push(SkippedEntry {
                 backend: candidate.clone(),
                 reason: "backend is not configured".to_string(),
             });
             continue;
         };
-        let probe = match state
+        let probe = match runtime
             .router
             .registry()
             .get(candidate)
@@ -849,16 +1112,17 @@ async fn execute_with_fallback(
         ctx.cost_per_1k_tokens = backend.cost_per_1k_tokens;
         let attempt_started = Instant::now();
         let url = format!("{}/v1/chat/completions", backend.url.trim_end_matches('/'));
-        let upstream = state
+        let mut request = state
             .client
             .post(&url)
             .timeout(Duration::from_millis(
-                state.config.timeouts.backend_timeout_ms,
+                runtime.config.timeouts.backend_timeout_ms,
             ))
-            .header(CONTENT_TYPE, "application/json")
-            .json(payload)
-            .send()
-            .await;
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(backend_key) = runtime.backend_keys.get(candidate) {
+            request = request.bearer_auth(backend_key);
+        }
+        let upstream = request.json(payload).send().await;
 
         let failure: Option<(StatusCode, String)> = match upstream {
             Err(err) => {
@@ -873,7 +1137,7 @@ async fn execute_with_fallback(
                 } else {
                     format!("request failed: {}", err.without_url())
                 };
-                record_attempt_failure(&state, candidate, probe);
+                record_attempt_failure(&runtime, candidate, probe);
                 Some((status, reason))
             }
             Ok(response) => {
@@ -886,7 +1150,7 @@ async fn execute_with_fallback(
                     let retryable =
                         upstream_status.is_server_error() || upstream_status.as_u16() == 429;
                     if !retryable {
-                        record_attempt_success(&state, candidate, probe, attempt_started);
+                        record_attempt_success(&runtime, candidate, probe, attempt_started);
                         let latency = attempt_started.elapsed().as_millis() as u64;
                         attempts.push(AttemptRecord {
                             backend: candidate.clone(),
@@ -916,19 +1180,19 @@ async fn execute_with_fallback(
                             request_id,
                         );
                     }
-                    record_attempt_failure(&state, candidate, probe);
+                    record_attempt_failure(&runtime, candidate, probe);
                     Some((StatusCode::BAD_GATEWAY, reason))
                 } else if !stream_requested {
                     // Read the whole body before replying so a body failure can still retry.
                     match response.bytes().await {
                         Err(err) => {
                             let reason = format!("response body failed: {err}");
-                            record_attempt_failure(&state, candidate, probe);
+                            record_attempt_failure(&runtime, candidate, probe);
                             Some((StatusCode::BAD_GATEWAY, reason))
                         }
                         Ok(bytes) => {
                             let latency = attempt_started.elapsed().as_millis() as u64;
-                            record_attempt_success(&state, candidate, probe, attempt_started);
+                            record_attempt_success(&runtime, candidate, probe, attempt_started);
                             attempts.push(AttemptRecord {
                                 backend: candidate.clone(),
                                 outcome: "success".to_string(),
@@ -978,7 +1242,7 @@ async fn execute_with_fallback(
                     }
                 } else {
                     // Streaming starts here. After the first byte, no retry is allowed.
-                    record_attempt_success(&state, candidate, probe, attempt_started);
+                    record_attempt_success(&runtime, candidate, probe, attempt_started);
                     ctx.attempts = attempts;
                     ctx.backend = Some(candidate.clone());
                     let content_type = response
@@ -995,7 +1259,6 @@ async fn execute_with_fallback(
                         attempt_started,
                         http_attempts,
                         max_attempts,
-                        plan_iter.peek().is_some(),
                         response,
                         content_type,
                         request_id,
@@ -1058,16 +1321,21 @@ async fn execute_with_fallback(
     with_request_id(api_error(status, &message, "backend_failed"), request_id)
 }
 
-fn record_attempt_failure(state: &AppState, backend: &str, probe: bool) {
-    if let Some(runtime) = state.router.registry().get(backend) {
-        runtime.record_request_failure(Instant::now(), probe);
+fn record_attempt_failure(runtime: &RuntimeConfig, backend: &str, probe: bool) {
+    if let Some(backend_runtime) = runtime.router.registry().get(backend) {
+        backend_runtime.record_request_failure(Instant::now(), probe);
     }
 }
 
-fn record_attempt_success(state: &AppState, backend: &str, probe: bool, attempt_started: Instant) {
+fn record_attempt_success(
+    runtime: &RuntimeConfig,
+    backend: &str,
+    probe: bool,
+    attempt_started: Instant,
+) {
     let latency = attempt_started.elapsed().as_millis() as u64;
-    if let Some(runtime) = state.router.registry().get(backend) {
-        runtime.record_request_success(probe, latency);
+    if let Some(backend_runtime) = runtime.router.registry().get(backend) {
+        backend_runtime.record_request_success(probe, latency);
     }
 }
 
@@ -1081,7 +1349,6 @@ fn start_stream(
     attempt_started: Instant,
     http_attempts: u32,
     max_attempts: u32,
-    has_next: bool,
     response: reqwest::Response,
     content_type: HeaderValue,
     request_id: &str,
@@ -1098,7 +1365,7 @@ fn start_stream(
         attempt_started,
         http_attempts,
         max_attempts,
-        has_next,
+        has_next: false,
         finished: false,
         _permit: permit,
     };
