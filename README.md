@@ -8,6 +8,26 @@ One HTTP gateway in front of several model backends. It accepts chat-completions
 - `bash` and `curl` for the scripts
 - Docker with the Compose plugin for the container option (optional)
 
+## Live demo
+
+Public HTTPS link (Modal, free monthly credit, scales to zero when idle):
+
+```
+https://iam-dev-adarsh--model-router-gateway-gateway.us-east.modal.run
+```
+
+```bash
+curl -sS https://iam-dev-adarsh--model-router-gateway-gateway.us-east.modal.run/healthz
+curl -sS https://iam-dev-adarsh--model-router-gateway-gateway.us-east.modal.run/v1/models \
+  -H "Authorization: Bearer mrg-dev-live-7f3c9a21d4b8"
+curl -sS https://iam-dev-adarsh--model-router-gateway-gateway.us-east.modal.run/v1/chat/completions \
+  -H "Authorization: Bearer mrg-dev-live-7f3c9a21d4b8" -H "Content-Type: application/json" \
+  -d '{"model":"chat-default","messages":[{"role":"user","content":"say hello"}]}'
+```
+
+See `docs/live-demo.md` for all endpoints, real output, the plan and deploy
+notes. Admin password is in the Modal secret `router-admin`, not in the repo.
+
 ## Docs and ops files
 
 - `docs/openapi.yaml`: OpenAPI spec for the public API, admin API and mock control endpoints.
