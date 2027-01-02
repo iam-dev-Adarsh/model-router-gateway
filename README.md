@@ -8,6 +8,17 @@ One HTTP gateway in front of several model backends. It accepts chat-completions
 - `bash` and `curl` for the scripts
 - Docker with the Compose plugin for the container option (optional)
 
+## Docs and ops files
+
+- `docs/openapi.yaml`: OpenAPI spec for the public API, admin API and mock control endpoints.
+- `docs/api-examples.md`: copy paste curl commands with real example output from a live run.
+- `ops/alerts.yml`: Prometheus alert rules for backends down, open breakers, 429 share, error rate, p99 latency and queue wait.
+- `ops/grafana-dashboard.json`: Grafana dashboard to import (requests per second, error rate, latency percentiles, breaker state, queue depth, tokens and cost per key).
+- `scripts/install.sh`: install script for a clean Ubuntu 22.04 or 24.04 machine with only curl.
+- `ops/decisions.md`: short notes on queue bounds, fixed limit windows, breakers vs retries, config snapshots, in-memory counters and plain HTTP behind a proxy.
+- `CHANGELOG.md`: 1.0.0 feature list.
+- `docs/design.md`: full design, schema, metrics and log fields.
+
 ## Environment variables
 
 No secret is stored in a committed file. Set these before you start the gateway or compose:

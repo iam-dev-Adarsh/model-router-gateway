@@ -1,0 +1,79 @@
+# Prometheus alert rules for model-router-gateway.
+# Uses only metric names that the gateway exposes on /metrics.
+groups:
+  - name: model-router-gateway
+    rules:
+      - alert: RouterAllBackendsDown
+        expr: min(router_breaker_state) == 2
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "All backends have an open breaker"
+          description: "Every backend breaker is open (value 2). Chat requests will fail with 503 no_backend until a half-open probe succeeds."
+
+      - alert: RouterBreakerOpenTooLong
+        expr: router_breaker_state == 2
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Breaker for {{ $labels.backend }} has been open for more than 2 minutes"
+          description: "Backend {{ $labels.backend }} breaker is still open after 2 minutes. Check the backend health and the breaker_change log lines."
+
+      - alert: RouterRateLimitedShareHigh
+        expr: |
+          sum(rate(router_requests_total{status="429"}[5m]))
+          /
+          clamp_min(sum(rate(router_requests_total[5m])), 1e-9)
+          > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5 percent of chat requests get 429"
+          description: "The share of chat replies with status 429 is above 5 percent for 5 minutes. Check router_rate_limited_total by key and limit."
+
+      - alert: RouterErrorRateHigh
+        expr: |
+          sum(rate(router_requests_total{status=~"5.."}[5m]))
+          /
+          clamp_min(sum(rate(router_requests_total[5m])), 1e-9)
+          > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Chat error rate above 1 percent"
+          description: "The share of chat requests with a 5xx status is above 1 percent for 5 minutes. Check router_requests_total by status and the request log lines."
+
+      - alert: RouterP99LatencyHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum by (le) (rate(router_request_duration_seconds_bucket[5m]))
+          ) > 2
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p99 chat latency above 2 seconds"
+          description: "p99 chat request time is above the 2 s latency target (config route latency_target_ms 2000) for 5 minutes."
+
+      - alert: RouterQueueWaitingHigh
+        expr: max(router_queue_depth{state="waiting"}) > 16
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Many requests are waiting for a concurrency slot"
+          description: "More than 16 requests wait in the queue for 2 minutes (queue size is 64). Requests may soon get 503 queue_full or queue_timeout."
+
+      - alert: RouterQueueWaitP95High
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(router_queue_wait_seconds_bucket[5m]))) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p95 queue wait above 500 ms"
+          description: "The 95th percentile time a request waits for a slot is above 0.5 s for 5 minutes."

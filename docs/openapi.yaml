@@ -1,0 +1,621 @@
+openapi: 3.0.3
+info:
+  title: Model Router Gateway API
+  version: 1.0.0
+  description: |
+    Public API of model-router-gateway plus the mock backend control endpoints.
+
+    Chat requests need `Authorization: Bearer <api key>`. Admin API calls need
+    the signed `router_admin` cookie from `POST /admin/api/login`.
+
+    Error bodies use `{"error":{"message":...,"type":...,"code":...}}`.
+    Rate limited chat responses add `key`, `limit`, `limit_value`, `used`,
+    `window`, `reset_at_ms` and `retry_after` to that object, plus a
+    `Retry-After` header.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Gateway
+  - url: http://127.0.0.1:9001
+    description: Mock backend mock-a (mock-b on 9002, mock-c on 9003)
+tags:
+  - name: Public
+  - name: Admin
+  - name: Mock
+paths:
+  /healthz:
+    get:
+      tags: [Public]
+      summary: Liveness check
+      responses:
+        "200":
+          description: The gateway is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, service]
+                properties:
+                  status: { type: string, example: ok }
+                  service: { type: string, example: model-router-gateway }
+              example:
+                service: model-router-gateway
+                status: ok
+  /metrics:
+    get:
+      tags: [Public]
+      summary: Prometheus metrics
+      description: Prometheus text exposition format. Metric names and labels are listed in docs/design.md section 20.
+      responses:
+        "200":
+          description: Metrics text.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                router_requests_total{route="chat-default",backend="mock-a",status="200"} 1
+                router_breaker_state{backend="mock-a"} 0
+                router_queue_depth{state="active"} 0
+                router_queue_depth{state="waiting"} 0
+  /v1/models:
+    get:
+      tags: [Public]
+      summary: List model aliases
+      security:
+        - bearerKey: []
+      responses:
+        "200":
+          description: OpenAI style model list; ids are alias names from the config.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: { type: string, example: list }
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        object: { type: string, example: model }
+                        created: { type: integer, example: 0 }
+                        owned_by: { type: string, example: model-router-gateway }
+        "401":
+          $ref: "#/components/responses/Error"
+  /v1/chat/completions:
+    post:
+      tags: [Public]
+      summary: Chat completions with routing, retries and fallback
+      description: |
+        With `stream: false` (default) the reply is one JSON object.
+        With `stream: true` the reply is `text/event-stream` with `data:` chunks
+        and a final `data: [DONE]` line, passed through from the chosen backend.
+        If the stream breaks after bytes are sent, the gateway closes the stream
+        and logs the request with `partial: true`; no JSON error body is sent
+        after the stream has started.
+      security:
+        - bearerKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [model]
+              properties:
+                model:
+                  type: string
+                  description: Alias name from the config, for example `chat-default`.
+                messages:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      role: { type: string }
+                      content: { type: string }
+                stream:
+                  type: boolean
+                  default: false
+                tools:
+                  type: array
+                  items:
+                    type: object
+                  description: When present the request is classified as `tool_use`.
+                stream_options:
+                  type: object
+                  properties:
+                    include_usage: { type: boolean }
+      responses:
+        "200":
+          description: |
+            Chat completion JSON when `stream` is false, or SSE when `stream` is true.
+          headers:
+            X-Request-Id:
+              description: Request id, echoed from the request or made by the gateway.
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id: { type: string }
+                  object: { type: string, example: chat.completion }
+                  created: { type: integer }
+                  model: { type: string }
+                  choices:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        index: { type: integer }
+                        finish_reason: { type: string }
+                        message:
+                          type: object
+                          properties:
+                            role: { type: string }
+                            content: { type: string }
+                  usage:
+                    type: object
+                    properties:
+                      prompt_tokens: { type: integer }
+                      completion_tokens: { type: integer }
+                      total_tokens: { type: integer }
+            text/event-stream:
+              schema:
+                type: string
+                example: |
+                  data: {"choices":[{"delta":{"content":"hello"},"finish_reason":null,"index":0}],"object":"chat.completion.chunk"}
+                  data: [DONE]
+        "400":
+          description: "Invalid JSON body (`invalid_request`) or missing `model` field (`invalid_request`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: invalid_request
+                  message: "missing required string field `model`"
+                  type: invalid_request_error
+        "401":
+          $ref: "#/components/responses/Error"
+        "404":
+          description: "Alias is not in the config (`model_not_found`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: model_not_found
+                  message: "alias `no-such-model` is not configured"
+                  type: invalid_request_error
+        "429":
+          description: "Key is over a limit (`rate_limited`). Includes a `Retry-After` header."
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RateLimitErrorResponse" }
+        "502":
+          description: "All attempts failed with an upstream error (`backend_failed` or `upstream_error`)."
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: backend_failed
+                  message: "backend `mock-a` answered: upstream returned status 500; all attempts failed (mock-a)"
+                  type: invalid_request_error
+        "503":
+          description: |
+            No backend is available (`no_backend`), the queue is full (`queue_full`)
+            or the queue wait timed out (`queue_timeout`). Includes `Retry-After`
+            for queue errors.
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: queue_full
+                  message: "request queue is full (64 waiting, size 64); retry after 3 s"
+                  type: invalid_request_error
+        "504":
+          description: "All attempts failed with a timeout (`backend_failed`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+        default:
+          description: "A non-retryable upstream status (for example 400) is returned as is with code `upstream_error`."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+  /admin/api/login:
+    post:
+      tags: [Admin]
+      summary: Start an admin session
+      description: |
+        Checks `user` and `password` in constant time. On success sets
+        `router_admin=<v1>.<expiry_unix_s>.<sig>; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=28800`.
+        Five tries per IP per minute; the sixth gets 429 with `Retry-After`.
+        Malformed JSON gets 400 or 422 and a wrong content type gets 415 from the
+        web framework, with a plain text body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user, password]
+              properties:
+                user: { type: string, example: admin }
+                password: { type: string }
+      responses:
+        "200":
+          description: Cookie set in `Set-Cookie`.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  expires_in_s: { type: integer, example: 28800 }
+        "401":
+          description: "Wrong user or password (`invalid_credentials`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: invalid_credentials
+                  message: wrong user or password
+                  type: invalid_request_error
+        "429":
+          description: "More than 5 tries in a minute from this IP (`too_many_attempts`). Includes `Retry-After`."
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminRateLimitResponse" }
+        "503":
+          description: Admin is disabled because the admin password environment variable is missing or short. Plain text reason in the body.
+          content:
+            text/plain:
+              schema: { type: string }
+              example: "admin is disabled: environment variable `ROUTER_ADMIN_PASSWORD` is not set or is shorter than 8 characters"
+  /admin/api/logout:
+    post:
+      tags: [Admin]
+      summary: Clear the admin session cookie
+      responses:
+        "200":
+          description: Cookie cleared with `Max-Age=0`.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+  /admin/api/status:
+    get:
+      tags: [Admin]
+      summary: Admin status snapshot
+      description: Needs a valid `router_admin` cookie.
+      security:
+        - adminCookie: []
+      responses:
+        "200":
+          description: Config generation, uptime, aliases, routes, backends, stats, limits, usage, queue and recent decisions.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AdminStatus" }
+        "401":
+          description: "No cookie, bad signature or expired cookie (`unauthorized`)."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: unauthorized
+                  message: admin login required
+                  type: invalid_request_error
+        "503":
+          description: Admin is disabled because the admin password environment variable is missing or short. Plain text reason in the body.
+          content:
+            text/plain:
+              schema: { type: string }
+  /health:
+    get:
+      tags: [Mock]
+      summary: Mock backend health
+      servers:
+        - url: http://127.0.0.1:9001
+      responses:
+        "200":
+          description: The mock is healthy.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  name: { type: string, example: mock-a }
+        "503":
+          description: The mock is hanging (`hang` is true).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: hanging }
+                  name: { type: string, example: mock-a }
+  /control:
+    get:
+      tags: [Mock]
+      summary: Read mock control state
+      responses:
+        "200":
+          description: Current mock state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MockState" }
+    post:
+      tags: [Mock]
+      summary: Change mock failure modes
+      description: Any field can be set. Unknown fields are rejected with 400.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MockPatch" }
+      responses:
+        "200":
+          description: New mock state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MockState" }
+        "400":
+          description: "Bad value (`bad_control_value`), bad JSON or unknown field."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorResponse" }
+              example:
+                error:
+                  code: bad_control_value
+                  message: "error_rate must be between 0.0 and 1.0, got 2"
+                  type: invalid_request_error
+  /control/recover:
+    post:
+      tags: [Mock]
+      summary: Clear mock failure modes
+      description: Sets `hang` to false, `error_rate` to 0.0 and clears `fail_after_chunks`.
+      responses:
+        "200":
+          description: New mock state.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MockState" }
+components:
+  securitySchemes:
+    bearerKey:
+      type: http
+      scheme: bearer
+      description: Client API key from the auth env variable.
+    adminCookie:
+      type: apiKey
+      in: cookie
+      name: router_admin
+  responses:
+    Error:
+      description: "Error response (`invalid_api_key` for missing or unknown key, or the code shown in the operation)."
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          example:
+            error:
+              code: invalid_api_key
+              message: "missing Authorization: Bearer <api key> header"
+              type: invalid_request_error
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message: { type: string }
+            type: { type: string, example: invalid_request_error }
+            code: { type: string }
+    RateLimitErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code, key, limit, limit_value, used, window, reset_at_ms, retry_after]
+          properties:
+            message: { type: string }
+            type: { type: string, example: rate_limit_error }
+            code: { type: string, example: rate_limited }
+            key: { type: string }
+            limit: { type: string, enum: [requests_per_minute, tokens_per_minute, daily_token_quota] }
+            limit_value: { type: integer }
+            used: { type: integer }
+            window: { type: string, enum: [minute, day] }
+            reset_at_ms: { type: integer }
+            retry_after: { type: integer }
+    AdminRateLimitResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code, retry_after]
+          properties:
+            message: { type: string }
+            type: { type: string, example: rate_limit_error }
+            code: { type: string, example: too_many_attempts }
+            retry_after: { type: integer }
+    MockState:
+      type: object
+      properties:
+        name: { type: string }
+        latency_ms: { type: integer }
+        error_rate: { type: number }
+        hang: { type: boolean }
+        chunk_ms: { type: integer }
+        words_per_reply: { type: integer }
+        fail_after_chunks: { type: integer, nullable: true }
+        requests: { type: integer }
+    MockPatch:
+      type: object
+      properties:
+        latency_ms: { type: integer }
+        error_rate: { type: number }
+        hang: { type: boolean }
+        chunk_ms: { type: integer }
+        words_per_reply: { type: integer }
+        fail_after_chunks: { type: integer, nullable: true }
+    UsageTotals:
+      type: object
+      properties:
+        requests: { type: integer }
+        tokens_in: { type: integer }
+        tokens_out: { type: integer }
+        cost_usd: { type: number }
+    AdminStatus:
+      type: object
+      description: Full field list is in docs/design.md section 14 and docs/api-examples.md.
+      properties:
+        gateway: { type: string, example: model-router-gateway }
+        config_generation: { type: integer }
+        uptime_s: { type: integer }
+        aliases:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              backends:
+                type: array
+                items: { type: string }
+        routes:
+          type: array
+          items:
+            type: object
+            properties:
+              alias: { type: string }
+              request_type: { type: string }
+              max_cost_per_1k_tokens: { type: number }
+              latency_target_ms: { type: integer }
+              weights:
+                type: object
+                additionalProperties: { type: integer }
+        backends:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              state: { type: string, enum: [closed, open, half-open] }
+              failures: { type: integer }
+              max_failures: { type: integer }
+              health_failures: { type: integer }
+              health_failures_total: { type: integer }
+              breaker_opens: { type: integer }
+              last_check_ms: { type: integer, nullable: true }
+              last_check_ok: { type: boolean, nullable: true }
+              last_check_latency_ms: { type: integer, nullable: true }
+              rolling_latency_ms: { type: integer }
+              latency_samples: { type: integer }
+              open_remaining_ms: { type: integer }
+              probe_in_flight: { type: boolean }
+        stats:
+          type: object
+          properties:
+            window_s: { type: integer }
+            requests_in_window: { type: integer }
+            backends:
+              type: array
+              items:
+                type: object
+                properties:
+                  name: { type: string }
+                  requests_per_minute: { type: integer }
+                  errors: { type: integer }
+                  error_rate: { type: number }
+                  traffic_share: { type: number }
+                  avg_latency_ms: { type: integer }
+        limits:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              limits:
+                type: object
+                properties:
+                  requests_per_minute: { type: integer }
+                  tokens_per_minute: { type: integer }
+                  daily_token_quota: { type: integer }
+              used_requests: { type: integer }
+              used_tokens: { type: integer }
+              used_daily_tokens: { type: integer }
+              minute_reset_at_ms: { type: integer }
+              day_reset_at_ms: { type: integer }
+        usage:
+          type: object
+          properties:
+            since_start: { $ref: "#/components/schemas/UsageTotals" }
+            by_key:
+              type: array
+              items:
+                allOf:
+                  - $ref: "#/components/schemas/UsageTotals"
+                  - type: object
+                    properties:
+                      key: { type: string }
+            by_backend:
+              type: array
+              items:
+                allOf:
+                  - $ref: "#/components/schemas/UsageTotals"
+                  - type: object
+                    properties:
+                      backend: { type: string }
+            days:
+              type: array
+              items:
+                allOf:
+                  - $ref: "#/components/schemas/UsageTotals"
+                  - type: object
+                    properties:
+                      day: { type: string, example: "2027-01-02" }
+        queue:
+          type: object
+          properties:
+            active: { type: integer }
+            waiting: { type: integer }
+            max_concurrent: { type: integer }
+            queue_size: { type: integer }
+        decisions:
+          type: array
+          description: Recent routing decisions, newest first.
+          items:
+            type: object
